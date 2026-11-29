@@ -19,6 +19,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
+from scipy import stats as scipy_stats
 import torch
 
 from braindecoding.config import project_path
@@ -169,6 +170,221 @@ def _apply_preprocess_sig(
     return out
 
 
+def _resolve_subject_labels(
+    encoded: Mapping[str, Any],
+    subject_map: Mapping[str, int] | None,
+) -> list[str] | None:
+    raw_idx = encoded.get("subject_indices")
+    if raw_idx is None:
+        return None
+    inv = (
+        {int(idx): str(subj) for subj, idx in subject_map.items()}
+        if subject_map
+        else {}
+    )
+    arr = (
+        raw_idx.detach().cpu().numpy()
+        if isinstance(raw_idx, torch.Tensor)
+        else np.asarray(raw_idx)
+    )
+    return [inv.get(int(v), f"subj-{int(v)}") for v in arr.tolist()]
+
+
+def _summarize_per_subject_retrieval(
+    ranks: np.ndarray,
+    words: Sequence[str],
+    covered: np.ndarray,
+    subject_ids: Sequence[str],
+) -> dict[str, Any]:
+    """按受试者分别计算平衡词宏平均 Top-10/Top-1，再汇总跨被试均值、标准差与 SEM。"""
+    subj_arr = np.asarray([str(s) for s in subject_ids], dtype=object)
+    unique_subjs = sorted(set(subj_arr.tolist()))
+    by_subject: dict[str, dict[str, Any]] = {}
+    top10_vals: list[float] = []
+    top1_vals: list[float] = []
+    for subj in unique_subjs:
+        sel = subj_arr == subj
+        sub_words = [str(w) for w, keep in zip(words, sel) if keep]
+        sub_summary = _summarize_retrieval_slice(ranks[sel], sub_words, covered[sel])
+        by_subject[subj] = {
+            "query_count": int(sub_summary["query_count"]),
+            "macro_top10": float(sub_summary["macro_top10"]),
+            "macro_top1": float(sub_summary["macro_top1"]),
+            "micro_top10": float(sub_summary["micro_top10"]),
+            "median_rank": float(sub_summary["median_rank"]),
+        }
+        if np.isfinite(sub_summary["macro_top10"]):
+            top10_vals.append(float(sub_summary["macro_top10"]))
+        if np.isfinite(sub_summary["macro_top1"]):
+            top1_vals.append(float(sub_summary["macro_top1"]))
+
+    def _stats_summary(vals: list[float]) -> tuple[float, float, float, float, float]:
+        if not vals:
+            return float("nan"), float("nan"), float("nan"), float("nan"), float("nan")
+        arr = np.asarray(vals, dtype=np.float64)
+        mean_v = float(np.mean(arr))
+        std_v = float(np.std(arr, ddof=1)) if len(arr) >= 2 else 0.0
+        sem_v = float(std_v / np.sqrt(len(arr))) if len(arr) >= 2 else 0.0
+        return mean_v, std_v, sem_v, float(np.min(arr)), float(np.max(arr))
+
+    m10, sd10, sem10, min10, max10 = _stats_summary(top10_vals)
+    m1, sd1, sem1, _, _ = _stats_summary(top1_vals)
+    return {
+        "subject_count": int(len(top10_vals)),
+        "macro_top10_mean": m10,
+        "macro_top10_std": sd10,
+        "macro_top10_sem": sem10,
+        "macro_top10_min": min10,
+        "macro_top10_max": max10,
+        "macro_top1_mean": m1,
+        "macro_top1_std": sd1,
+        "macro_top1_sem": sem1,
+        "by_subject": by_subject,
+    }
+
+
+def _compute_paired_wilcoxon(
+    model_by_subject: Mapping[str, float],
+    base_by_subject: Mapping[str, float],
+) -> dict[str, Any]:
+    """跨共有受试者执行配对 Wilcoxon 符号秩检验（双侧 + 单侧 model > base）。"""
+    shared = sorted(
+        s
+        for s in (set(model_by_subject) & set(base_by_subject))
+        if np.isfinite(model_by_subject[s]) and np.isfinite(base_by_subject[s])
+    )
+    if not shared:
+        return {
+            "total_subjects": 0,
+            "mean_diff": float("nan"),
+            "median_diff": float("nan"),
+            "sem_diff": float("nan"),
+            "positive_subjects": 0,
+            "negative_subjects": 0,
+            "zero_subjects": 0,
+            "wilcoxon_statistic": float("nan"),
+            "p_value_two_sided": float("nan"),
+            "p_value_greater": float("nan"),
+        }
+    diffs = np.asarray(
+        [float(model_by_subject[s]) - float(base_by_subject[s]) for s in shared],
+        dtype=np.float64,
+    )
+    n = int(len(diffs))
+    mean_d = float(np.mean(diffs))
+    med_d = float(np.median(diffs))
+    sem_d = float(np.std(diffs, ddof=1) / np.sqrt(n)) if n >= 2 else 0.0
+    pos_n = int(np.sum(diffs > 1e-12))
+    neg_n = int(np.sum(diffs < -1e-12))
+    zero_n = int(n - pos_n - neg_n)
+
+    if n < 2 or (pos_n == 0 and neg_n == 0):
+        stat_val = 0.0
+        p_two = 1.0
+        p_gt = 1.0
+    else:
+        res_two = scipy_stats.wilcoxon(
+            diffs, zero_method="wilcox", alternative="two-sided"
+        )
+        res_gt = scipy_stats.wilcoxon(
+            diffs, zero_method="wilcox", alternative="greater"
+        )
+        stat_val = float(res_two.statistic)
+        p_two = float(res_two.pvalue)
+        p_gt = float(res_gt.pvalue)
+
+    return {
+        "total_subjects": n,
+        "mean_diff": mean_d,
+        "median_diff": med_d,
+        "sem_diff": sem_d,
+        "positive_subjects": pos_n,
+        "negative_subjects": neg_n,
+        "zero_subjects": zero_n,
+        "wilcoxon_statistic": stat_val,
+        "p_value_two_sided": p_two,
+        "p_value_greater": p_gt,
+    }
+
+
+def _aggregate_shifted_metrics(
+    clean_metrics: Mapping[str, Mapping[str, Any]],
+    shifted_by_offset: Mapping[str, Mapping[str, Mapping[str, Any]]],
+    vocab_keys: Sequence[str],
+) -> dict[str, dict[str, Any]]:
+    """聚合多错位负对照均值、标准差、Net 净增益及逐受试者均值 ± SEM。"""
+    shifted_agg: dict[str, dict[str, Any]] = {}
+    if not shifted_by_offset:
+        return shifted_agg
+    for vk in vocab_keys:
+        sh10 = [float(entry[vk]["macro_top10"]) for entry in shifted_by_offset.values()]
+        sh1 = [float(entry[vk]["macro_top1"]) for entry in shifted_by_offset.values()]
+        c10 = float(clean_metrics[vk]["macro_top10"])
+        c1 = float(clean_metrics[vk]["macro_top1"])
+        mean_sh10 = float(np.mean(sh10))
+        mean_sh1 = float(np.mean(sh1))
+        agg_entry: dict[str, Any] = {
+            "shifted_macro_top10_mean": mean_sh10,
+            "shifted_macro_top10_std": float(np.std(sh10)),
+            "net_macro_top10": c10 - mean_sh10,
+            "shifted_macro_top1_mean": mean_sh1,
+            "shifted_macro_top1_std": float(np.std(sh1)),
+            "net_macro_top1": c1 - mean_sh1,
+        }
+        clean_ps = clean_metrics[vk].get("per_subject")
+        if isinstance(clean_ps, Mapping) and clean_ps.get("by_subject"):
+            by_subj_out: dict[str, dict[str, float]] = {}
+            sh_means: list[float] = []
+            net_vals: list[float] = []
+            for subj in sorted(clean_ps["by_subject"]):
+                c_s10 = float(clean_ps["by_subject"][subj]["macro_top10"])
+                off_vals = [
+                    float(entry[vk]["per_subject"]["by_subject"][subj]["macro_top10"])
+                    for entry in shifted_by_offset.values()
+                    if isinstance(entry[vk].get("per_subject"), Mapping)
+                    and subj in entry[vk]["per_subject"].get("by_subject", {})
+                ]
+                if not off_vals:
+                    continue
+                sh_s10 = float(np.mean(off_vals))
+                net_s10 = c_s10 - sh_s10
+                by_subj_out[subj] = {
+                    "shifted_macro_top10_mean": sh_s10,
+                    "net_macro_top10": net_s10,
+                }
+                if np.isfinite(sh_s10):
+                    sh_means.append(sh_s10)
+                if np.isfinite(net_s10):
+                    net_vals.append(net_s10)
+            sh_arr = np.asarray(sh_means, dtype=np.float64)
+            net_arr = np.asarray(net_vals, dtype=np.float64)
+            agg_entry["per_subject"] = {
+                "subject_count": int(len(net_arr)),
+                "shifted_macro_top10_mean": (
+                    float(np.mean(sh_arr)) if len(sh_arr) else float("nan")
+                ),
+                "shifted_macro_top10_sem": (
+                    float(np.std(sh_arr, ddof=1) / np.sqrt(len(sh_arr)))
+                    if len(sh_arr) >= 2
+                    else 0.0
+                ),
+                "net_macro_top10_mean": (
+                    float(np.mean(net_arr)) if len(net_arr) else float("nan")
+                ),
+                "net_macro_top10_std": (
+                    float(np.std(net_arr, ddof=1)) if len(net_arr) >= 2 else 0.0
+                ),
+                "net_macro_top10_sem": (
+                    float(np.std(net_arr, ddof=1) / np.sqrt(len(net_arr)))
+                    if len(net_arr) >= 2
+                    else 0.0
+                ),
+                "by_subject": by_subj_out,
+            }
+        shifted_agg[vk] = agg_entry
+    return shifted_agg
+
+
 def _score_vocab_banks(
     predictions: torch.Tensor | np.ndarray,
     words: Sequence[str],
@@ -176,6 +392,7 @@ def _score_vocab_banks(
     vocab_banks: Mapping[int, tuple[list[str], np.ndarray]],
     *,
     device: torch.device,
+    subject_ids: Sequence[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     mask = np.asarray(eval_mask, dtype=bool)
     preds_sub = (
@@ -184,6 +401,11 @@ def _score_vocab_banks(
         else predictions[torch.as_tensor(mask, dtype=torch.bool)]
     )
     words_sub = [str(w) for w, keep in zip(words, mask) if keep]
+    subjs_sub = (
+        [str(s) for s, keep in zip(subject_ids, mask) if keep]
+        if subject_ids is not None
+        else None
+    )
     out: dict[str, dict[str, Any]] = {}
     for v_size, (cand_words, cand_bank) in vocab_banks.items():
         scored = score_embeddings_against_bank(
@@ -199,6 +421,10 @@ def _score_vocab_banks(
         )
         summary["requested_vocab_size"] = int(v_size)
         summary["actual_vocab_size"] = int(len(cand_words))
+        if subjs_sub is not None:
+            summary["per_subject"] = _summarize_per_subject_retrieval(
+                scored["ranks"], words_sub, scored["covered"], subjs_sub
+            )
         out[f"V{int(v_size)}"] = summary
     return out
 
@@ -254,6 +480,7 @@ def run_dascoli_comparison_evaluation(
     precision: str = "bf16-mixed",
     skip_shifted: bool = False,
     skip_spliced: bool = False,
+    include_test_freq_vocab_audit: bool = True,
     max_eval_rows: int | None = None,
     require_cache: bool = True,
     show_progress: bool = False,
@@ -337,6 +564,53 @@ def run_dascoli_comparison_evaluation(
             "chance_top10": round(min(10.0, float(len(cand_words))) / max(1, len(cand_words)), 6),
             "chance_top1": round(1.0 / max(1, len(cand_words)), 6),
         }
+
+    # 严格隔离的辅助审计词表（仅用于对齐 d'Ascoli callbacks.py test-freq 词表口径差，严禁混入主表）
+    audit_test_freq_banks: dict[int, tuple[list[str], np.ndarray]] = {}
+    audit_test_freq_meta: dict[str, Any] | None = None
+    if include_test_freq_vocab_audit and resolved_vocab_sizes:
+        audit_req_size = (
+            250 if 250 in resolved_vocab_sizes else int(resolved_vocab_sizes[0])
+        )
+        eval_word_col = (
+            "normalized_word" if "normalized_word" in eval_table.columns else "标准词"
+        )
+        eval_words_all = [
+            w
+            for w in eval_table[eval_word_col].astype(str).tolist()
+            if w in base_eval_ds.embedding_map
+        ]
+        if eval_words_all:
+            audit_eff_size = min(int(audit_req_size), len(set(eval_words_all)))
+            audit_cand_words = list(
+                build_frequency_vocabulary(eval_words_all, size=audit_eff_size)
+            )
+            audit_cand_bank = np.stack(
+                [
+                    np.asarray(base_eval_ds.embedding_map[w], dtype=np.float32)
+                    for w in audit_cand_words
+                ]
+            )
+            audit_test_freq_banks[int(audit_req_size)] = (
+                audit_cand_words,
+                audit_cand_bank,
+            )
+            train_ref_words = set(vocab_banks[int(audit_req_size)][0])
+            overlap_cnt = len(set(audit_cand_words) & train_ref_words)
+            audit_test_freq_meta = {
+                "vocab_key": f"V{int(audit_req_size)}",
+                "requested_size": int(audit_req_size),
+                "actual_size": int(len(audit_cand_words)),
+                "source": "eval_split_frequency_audit_only_not_for_primary_table",
+                "overlap_with_train_vocab_count": int(overlap_cnt),
+                "overlap_with_train_vocab_ratio": round(
+                    float(overlap_cnt) / max(1, len(audit_cand_words)), 6
+                ),
+                "chance_top10": round(
+                    min(10.0, float(len(audit_cand_words))) / max(1, len(audit_cand_words)),
+                    6,
+                ),
+            }
 
     device = choose_device(cfg["training"].get("device", "auto"))
     if device.type == "cuda":
@@ -494,6 +768,19 @@ def run_dascoli_comparison_evaluation(
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
+        clean_subject_labels = _resolve_subject_labels(
+            clean_encoded, getattr(clean_ds, "subject_map", None)
+        )
+        spliced_subject_labels = (
+            _resolve_subject_labels(
+                spliced_encoded, getattr(clean_ds, "subject_map", None)
+            )
+            if spliced_encoded is not None
+            else None
+        )
+        vocab_keys = [f"V{int(v_size)}" for v_size in resolved_vocab_sizes]
+        audit_vocab_keys = [f"V{int(v_size)}" for v_size in audit_test_freq_banks]
+
         per_horizon_report: dict[str, Any] = {}
         for h_name, h_preds, h_common_mask in horizon_views:
             clean_metrics = _score_vocab_banks(
@@ -502,9 +789,11 @@ def run_dascoli_comparison_evaluation(
                 h_common_mask,
                 vocab_banks,
                 device=device,
+                subject_ids=clean_subject_labels,
             )
 
             shifted_by_offset: dict[str, dict[str, Any]] = {}
+            audit_shifted_by_offset: dict[str, dict[str, Any]] = {}
             preroll_modes: set[str] = set()
             for s_sec, sh_enc, preroll_mode in shifted_encoded_list:
                 preroll_modes.add(preroll_mode)
@@ -512,40 +801,34 @@ def run_dascoli_comparison_evaluation(
                     (vn, (vp, vm)) for vn, vp, vm in _extract_horizon_views(sh_enc)
                 )
                 sh_preds, sh_mask = sh_views[h_name]
-                shifted_by_offset[f"{s_sec:+.1f}s"] = _score_vocab_banks(
+                sh_subjs = _resolve_subject_labels(
+                    sh_enc, getattr(clean_ds, "subject_map", None)
+                )
+                offset_key = f"{s_sec:+.1f}s"
+                shifted_by_offset[offset_key] = _score_vocab_banks(
                     sh_preds,
                     sh_enc["words"],
                     sh_mask,
                     vocab_banks,
                     device=device,
+                    subject_ids=sh_subjs,
                 )
+                if audit_test_freq_banks:
+                    audit_shifted_by_offset[offset_key] = _score_vocab_banks(
+                        sh_preds,
+                        sh_enc["words"],
+                        sh_mask,
+                        audit_test_freq_banks,
+                        device=device,
+                        subject_ids=sh_subjs,
+                    )
 
-            shifted_agg: dict[str, dict[str, Any]] = {}
-            if shifted_by_offset:
-                for v_size in resolved_vocab_sizes:
-                    vk = f"V{int(v_size)}"
-                    sh10 = [
-                        float(entry[vk]["macro_top10"])
-                        for entry in shifted_by_offset.values()
-                    ]
-                    sh1 = [
-                        float(entry[vk]["macro_top1"])
-                        for entry in shifted_by_offset.values()
-                    ]
-                    c10 = float(clean_metrics[vk]["macro_top10"])
-                    c1 = float(clean_metrics[vk]["macro_top1"])
-                    mean_sh10 = float(np.mean(sh10))
-                    mean_sh1 = float(np.mean(sh1))
-                    shifted_agg[vk] = {
-                        "shifted_macro_top10_mean": mean_sh10,
-                        "shifted_macro_top10_std": float(np.std(sh10)),
-                        "net_macro_top10": c10 - mean_sh10,
-                        "shifted_macro_top1_mean": mean_sh1,
-                        "shifted_macro_top1_std": float(np.std(sh1)),
-                        "net_macro_top1": c1 - mean_sh1,
-                    }
+            shifted_agg = _aggregate_shifted_metrics(
+                clean_metrics, shifted_by_offset, vocab_keys
+            )
 
             spliced_metrics: dict[str, Any] | None = None
+            audit_spliced_metrics: dict[str, Any] | None = None
             if spliced_encoded is not None and bundle["spliced_bundle"] is not None:
                 sp_ds, _, sp_audit = bundle["spliced_bundle"]
                 sp_views = dict(
@@ -563,7 +846,36 @@ def run_dascoli_comparison_evaluation(
                         strict_mask,
                         vocab_banks,
                         device=device,
+                        subject_ids=spliced_subject_labels,
                     ),
+                }
+                if audit_test_freq_banks:
+                    audit_spliced_metrics = _score_vocab_banks(
+                        sp_preds,
+                        spliced_encoded["words"],
+                        strict_mask,
+                        audit_test_freq_banks,
+                        device=device,
+                        subject_ids=spliced_subject_labels,
+                    )
+
+            audit_horizon_entry: dict[str, Any] | None = None
+            if audit_test_freq_banks:
+                audit_clean = _score_vocab_banks(
+                    h_preds,
+                    clean_encoded["words"],
+                    h_common_mask,
+                    audit_test_freq_banks,
+                    device=device,
+                    subject_ids=clean_subject_labels,
+                )
+                audit_shifted_agg = _aggregate_shifted_metrics(
+                    audit_clean, audit_shifted_by_offset, audit_vocab_keys
+                )
+                audit_horizon_entry = {
+                    "clean": audit_clean,
+                    "shifted_aggregate": audit_shifted_agg,
+                    "spliced_same_word": audit_spliced_metrics,
                 }
 
             per_horizon_report[h_name] = {
@@ -572,6 +884,7 @@ def run_dascoli_comparison_evaluation(
                 "shifted_per_offset": shifted_by_offset,
                 "preroll_modes": sorted(preroll_modes),
                 "spliced_same_word": spliced_metrics,
+                "audit_test_freq_vocab": audit_horizon_entry,
             }
 
             row_label = label if h_name == "default" else f"{label} [{h_name}]"
@@ -586,6 +899,12 @@ def run_dascoli_comparison_evaluation(
                 prefix = vk.lower()
                 row[f"{prefix}_clean_top10"] = clean_metrics[vk]["macro_top10"]
                 row[f"{prefix}_clean_top1"] = clean_metrics[vk]["macro_top1"]
+                clean_ps = clean_metrics[vk].get("per_subject")
+                if isinstance(clean_ps, Mapping):
+                    row[f"{prefix}_clean_subj_mean_top10"] = clean_ps[
+                        "macro_top10_mean"
+                    ]
+                    row[f"{prefix}_clean_subj_sem_top10"] = clean_ps["macro_top10_sem"]
                 if vk in shifted_agg:
                     row[f"{prefix}_shifted_top10"] = shifted_agg[vk][
                         "shifted_macro_top10_mean"
@@ -595,6 +914,14 @@ def run_dascoli_comparison_evaluation(
                         "shifted_macro_top1_mean"
                     ]
                     row[f"{prefix}_net_top1"] = shifted_agg[vk]["net_macro_top1"]
+                    sh_ps = shifted_agg[vk].get("per_subject")
+                    if isinstance(sh_ps, Mapping):
+                        row[f"{prefix}_net_subj_mean_top10"] = sh_ps[
+                            "net_macro_top10_mean"
+                        ]
+                        row[f"{prefix}_net_subj_sem_top10"] = sh_ps[
+                            "net_macro_top10_sem"
+                        ]
                 else:
                     row[f"{prefix}_shifted_top10"] = None
                     row[f"{prefix}_net_top10"] = None
@@ -607,6 +934,12 @@ def run_dascoli_comparison_evaluation(
                     row[f"{prefix}_spsw_top1"] = spliced_metrics["metrics"][vk][
                         "macro_top1"
                     ]
+                    sp_ps = spliced_metrics["metrics"][vk].get("per_subject")
+                    if isinstance(sp_ps, Mapping):
+                        row[f"{prefix}_spsw_subj_mean_top10"] = sp_ps[
+                            "macro_top10_mean"
+                        ]
+                        row[f"{prefix}_spsw_subj_sem_top10"] = sp_ps["macro_top10_sem"]
                 else:
                     row[f"{prefix}_spsw_top10"] = None
                     row[f"{prefix}_spsw_top1"] = None
@@ -619,7 +952,7 @@ def run_dascoli_comparison_evaluation(
             "horizons": per_horizon_report,
         }
 
-    # 以首个模型（通常为 Stage 1 单窗）为基准补充相对增益列
+    # 以首个模型（通常为 Stage 1 单窗）为基准补充相对增益列与跨被试配对 Wilcoxon 显著性检验
     baseline_row = summary_rows[0] if summary_rows else None
     if baseline_row is not None:
         for row in summary_rows:
@@ -640,6 +973,97 @@ def run_dascoli_comparison_evaluation(
                     else None
                 )
 
+    # 收集每个 (model, horizon) 的受试者级映射，执行配对 Wilcoxon 检验（对比首模型）
+    flat_horizons: list[tuple[str, Mapping[str, Any]]] = []
+    for m_label, m_obj in models_report.items():
+        for h_name, h_obj in m_obj["horizons"].items():
+            row_label = m_label if h_name == "default" else f"{m_label} [{h_name}]"
+            flat_horizons.append((row_label, h_obj))
+
+    paired_subject_tests_vs_first: dict[str, dict[str, dict[str, Any]]] = {}
+    if len(flat_horizons) >= 2:
+        base_label, base_h = flat_horizons[0]
+        for cmp_label, cmp_h in flat_horizons[1:]:
+            per_vocab_tests: dict[str, dict[str, Any]] = {}
+            for v_size in resolved_vocab_sizes:
+                vk = f"V{int(v_size)}"
+                vk_tests: dict[str, Any] = {"baseline_model": base_label}
+                base_cln_ps = (base_h["clean"][vk].get("per_subject") or {}).get(
+                    "by_subject"
+                )
+                cmp_cln_ps = (cmp_h["clean"][vk].get("per_subject") or {}).get(
+                    "by_subject"
+                )
+                if base_cln_ps and cmp_cln_ps:
+                    vk_tests["clean_macro_top10"] = _compute_paired_wilcoxon(
+                        {k: v["macro_top10"] for k, v in cmp_cln_ps.items()},
+                        {k: v["macro_top10"] for k, v in base_cln_ps.items()},
+                    )
+                base_sh_ps = (
+                    (base_h.get("shifted_aggregate") or {})
+                    .get(vk, {})
+                    .get("per_subject")
+                    or {}
+                ).get("by_subject")
+                cmp_sh_ps = (
+                    (cmp_h.get("shifted_aggregate") or {})
+                    .get(vk, {})
+                    .get("per_subject")
+                    or {}
+                ).get("by_subject")
+                if base_sh_ps and cmp_sh_ps:
+                    vk_tests["net_macro_top10"] = _compute_paired_wilcoxon(
+                        {k: v["net_macro_top10"] for k, v in cmp_sh_ps.items()},
+                        {k: v["net_macro_top10"] for k, v in base_sh_ps.items()},
+                    )
+                base_sp_ps = (
+                    ((base_h.get("spliced_same_word") or {}).get("metrics") or {})
+                    .get(vk, {})
+                    .get("per_subject")
+                    or {}
+                ).get("by_subject")
+                cmp_sp_ps = (
+                    ((cmp_h.get("spliced_same_word") or {}).get("metrics") or {})
+                    .get(vk, {})
+                    .get("per_subject")
+                    or {}
+                ).get("by_subject")
+                if base_sp_ps and cmp_sp_ps:
+                    vk_tests["spsw_macro_top10"] = _compute_paired_wilcoxon(
+                        {k: v["macro_top10"] for k, v in cmp_sp_ps.items()},
+                        {k: v["macro_top10"] for k, v in base_sp_ps.items()},
+                    )
+                per_vocab_tests[vk] = vk_tests
+            paired_subject_tests_vs_first[cmp_label] = per_vocab_tests
+
+    audit_test_freq_report: dict[str, Any] | None = None
+    if audit_test_freq_meta is not None:
+        audit_vk = str(audit_test_freq_meta["vocab_key"])
+        audit_rows: list[dict[str, Any]] = []
+        for row_label, h_obj in flat_horizons:
+            ah = h_obj.get("audit_test_freq_vocab")
+            if not isinstance(ah, Mapping):
+                continue
+            cln_a = (ah.get("clean") or {}).get(audit_vk, {})
+            sh_a = (ah.get("shifted_aggregate") or {}).get(audit_vk, {})
+            sp_a = (ah.get("spliced_same_word") or {}).get(audit_vk, {})
+            cln_ps_a = cln_a.get("per_subject") or {}
+            audit_rows.append(
+                {
+                    "model": row_label,
+                    "clean_top10": cln_a.get("macro_top10"),
+                    "clean_subj_mean_top10": cln_ps_a.get("macro_top10_mean"),
+                    "clean_subj_sem_top10": cln_ps_a.get("macro_top10_sem"),
+                    "shifted_top10": sh_a.get("shifted_macro_top10_mean"),
+                    "net_top10": sh_a.get("net_macro_top10"),
+                    "spsw_top10": sp_a.get("macro_top10"),
+                }
+            )
+        audit_test_freq_report = {
+            "metadata": audit_test_freq_meta,
+            "summary_rows": audit_rows,
+        }
+
     return {
         "protocol_name": str(protocol_name),
         "dataset": str(dataset),
@@ -655,12 +1079,14 @@ def run_dascoli_comparison_evaluation(
         "preroll_seconds": float(effective_preroll),
         "min_gap_seconds": float(min_gap_seconds),
         "summary_table": summary_rows,
+        "paired_subject_tests_vs_first": paired_subject_tests_vs_first,
+        "audit_test_freq_vocab": audit_test_freq_report,
         "models": models_report,
     }
 
 
 def format_dascoli_comparison_table(report: Mapping[str, Any]) -> str:
-    """将双协议极简核心对比报告渲染为清晰等宽终端表格。"""
+    """将双协议极简核心对比报告渲染为清晰等宽终端表格（含可选受试者配对 Wilcoxon 摘要）。"""
     rows = report.get("summary_table") or []
     vocabs = list((report.get("vocabularies") or {}).keys())
     lines = [
@@ -708,6 +1134,47 @@ def format_dascoli_comparison_table(report: Mapping[str, Any]) -> str:
                 ]
             )
         lines.append(" | ".join(cells))
+
+    paired = report.get("paired_subject_tests_vs_first") or {}
+    if paired:
+        lines.append("")
+        lines.append("--- Per-Subject Paired Wilcoxon vs First Model ---")
+        for cmp_label, per_vk in paired.items():
+            parts: list[str] = []
+            for vk in vocabs:
+                vk_obj = per_vk.get(vk) or {}
+                for metric_key, short in (
+                    ("clean_macro_top10", "Cln"),
+                    ("net_macro_top10", "Net"),
+                    ("spsw_macro_top10", "SpSW"),
+                ):
+                    stat = vk_obj.get(metric_key)
+                    if not isinstance(stat, Mapping) or not stat.get("total_subjects"):
+                        continue
+                    p_two = float(stat["p_value_two_sided"])
+                    parts.append(
+                        f"{vk}.{short} {stat['mean_diff']*100:+.2f}±{stat['sem_diff']*100:.2f}pp "
+                        f"({stat['positive_subjects']}/{stat['total_subjects']}>0, p={p_two:.2e})"
+                    )
+            if parts:
+                lines.append(f"  {cmp_label}: " + " | ".join(parts))
+
+    audit_tf = report.get("audit_test_freq_vocab")
+    if isinstance(audit_tf, Mapping) and audit_tf.get("summary_rows"):
+        meta = audit_tf.get("metadata") or {}
+        lines.append(
+            f"--- Audit-Only Test-Freq {meta.get('vocab_key', 'V250')} "
+            f"(overlap w/ train={meta.get('overlap_with_train_vocab_ratio', 0.0)*100:.1f}%) ---"
+        )
+        for arow in audit_tf["summary_rows"]:
+            lines.append(
+                f"  {str(arow['model']):<20s} | "
+                f"Cln10={_pct(arow.get('clean_top10'))} "
+                f"(subj={_pct(arow.get('clean_subj_mean_top10'))}±{_pct(arow.get('clean_subj_sem_top10'))}) | "
+                f"Sh10={_pct(arow.get('shifted_top10'))} | "
+                f"Net10={_pp(arow.get('net_top10'))} | "
+                f"SpSW10={_pct(arow.get('spsw_top10'))}"
+            )
     return "\n".join(lines)
 
 
@@ -746,6 +1213,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--precision", default="bf16-mixed")
     parser.add_argument("--skip-shifted", action="store_true")
     parser.add_argument("--skip-spliced", action="store_true")
+    parser.add_argument(
+        "--no-test-freq-audit",
+        action="store_true",
+        help="禁用辅助的 test-freq V250 审计字段（默认开启且与主表严格分离）。",
+    )
     parser.add_argument("--max-eval-rows", type=int, default=None)
     parser.add_argument("--no-require-cache", action="store_true")
     parser.add_argument("--progress", action="store_true")
@@ -772,6 +1244,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         precision=args.precision,
         skip_shifted=bool(args.skip_shifted),
         skip_spliced=bool(args.skip_spliced),
+        include_test_freq_vocab_audit=not bool(args.no_test_freq_audit),
         max_eval_rows=args.max_eval_rows,
         require_cache=not bool(args.no_require_cache),
         show_progress=bool(args.progress),

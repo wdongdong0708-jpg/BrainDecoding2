@@ -222,7 +222,14 @@ def _try_fast_skip_unpacked(
     if marker_file.is_file():
         try:
             payload = json.loads(marker_file.read_text(encoding="utf-8"))
-            if int(payload.get("archive_size_bytes", -1)) == archive_size:
+            recorded_archive = str(payload.get("archive", ""))
+            same_archive_name = (not recorded_archive) or (
+                Path(recorded_archive).name == source_tar.name
+            )
+            if (
+                same_archive_name
+                and int(payload.get("archive_size_bytes", -1)) == archive_size
+            ):
                 members = payload.get("members")
                 if isinstance(members, list) and members:
                     total_bytes = 0
@@ -236,6 +243,7 @@ def _try_fast_skip_unpacked(
                     return len(members), total_bytes
         except Exception:
             pass
+        return None
 
     manifest_file = target_root / "_archive_manifest.json"
     if manifest_file.is_file():

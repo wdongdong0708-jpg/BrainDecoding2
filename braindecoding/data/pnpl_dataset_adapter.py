@@ -109,6 +109,15 @@ PALLIER2025_SIMPLEB2T_SPLIT_BY_RUN = {
     "09": "test",
 }
 
+# d'Ascoli et al. (2025) 官方代码 (pallier2023.py BAD_RUNS_LIST) 排除的 5 条故障记录。
+PALLIER2025_DASCOLI_BAD_RUN_KEYS: tuple[tuple[str, str, str, str], ...] = (
+    ("21", "01", "listen", "08"),
+    ("23", "01", "listen", "01"),
+    ("23", "01", "listen", "02"),
+    ("23", "01", "listen", "03"),
+    ("23", "01", "listen", "04"),
+)
+
 # SimpleB2T 附录 A.4 / Jayalath 2025 表 6：Armeni2022 按会话划分（1-8 训练 / 9 验证 / 10 测试）。
 ARMENI2022_SIMPLEB2T_SPLIT_BY_SESSION = {
     **{f"{index:03d}": "train" for index in range(1, 9)},
@@ -1613,6 +1622,8 @@ def _download_single_http_file(url: str, dest: Path, *, max_retries: int = 4) ->
 def _prefetch_pallier_subject_from_openneuro(
     pnpl_root: Path,
     run_keys: Sequence[tuple[str, str, str, str]],
+    *,
+    include_raw_fif: bool = True,
 ) -> None:
     """并发多连接预拉取 Pallier2025 单被试原始 FIF 与 events.tsv（优先 aria2c -x 8 -s 8 -j 4，回退 4 线程 requests）。"""
     download_items: list[tuple[str, Path]] = []
@@ -1620,11 +1631,15 @@ def _prefetch_pallier_subject_from_openneuro(
     for rk in run_keys:
         sub, ses, task, run = rk
         raw_fif, events_tsv, extra_tsv = _pallier_local_bids_paths(pnpl_root, rk)
-        candidates = [
-            (f"sub-{sub}/ses-{ses}/meg/{raw_fif.name}", raw_fif),
-            (f"sub-{sub}/ses-{ses}/meg/{events_tsv.name}", events_tsv),
-            (f"sourcedata/{extra_tsv.name}", extra_tsv),
-        ]
+        candidates: list[tuple[str, Path]] = []
+        if include_raw_fif:
+            candidates.append((f"sub-{sub}/ses-{ses}/meg/{raw_fif.name}", raw_fif))
+        candidates.extend(
+            [
+                (f"sub-{sub}/ses-{ses}/meg/{events_tsv.name}", events_tsv),
+                (f"sourcedata/{extra_tsv.name}", extra_tsv),
+            ]
+        )
         for rel_path, local_path in candidates:
             if local_path in seen_paths or local_path.is_file():
                 continue
@@ -2153,6 +2168,8 @@ def materialize_pnpl_dataset(
                             continue
 
                         prematched_by_rk: dict[tuple[str, str, str, str], tuple[dict[str, Any], Path]] = {}
+                        need_meta_only_rks: list[tuple[str, str, str, str]] = []
+                        meta_only_sidecars: dict[tuple[str, str, str, str], dict[str, Any]] = {}
                         need_fetch_rks: list[tuple[str, str, str, str]] = []
                         for rk in sub_run_keys:
                             sub_id_rk = _format_subject_id(rk[0])
@@ -2161,7 +2178,7 @@ def materialize_pnpl_dataset(
                             sidecar_rk = out_npy_rk.with_suffix(".json")
                             _, ev_rk, _ = _pallier_local_bids_paths(pnpl_root_path, rk)
                             fast_sc = None
-                            if not force and ev_rk.is_file():
+                            if not force:
                                 fast_sc = _sidecar_matches(
                                     out_npy_rk,
                                     sidecar_rk,
@@ -2171,13 +2188,33 @@ def materialize_pnpl_dataset(
                                     filter_high_hz=filter_high_hz,
                                 )
                             if fast_sc is not None:
-                                prematched_by_rk[rk] = (fast_sc, ev_rk)
+                                if ev_rk.is_file():
+                                    prematched_by_rk[rk] = (fast_sc, ev_rk)
+                                else:
+                                    # 已有 50 Hz .npy（如解包旧归档或云盘断点恢复），仅补拉轻量 events.tsv / extra_info.tsv，零重下 ~900MB 原始 FIF
+                                    need_meta_only_rks.append(rk)
+                                    meta_only_sidecars[rk] = fast_sc
                             else:
                                 need_fetch_rks.append(rk)
 
+                        if download and need_meta_only_rks:
+                            _prefetch_pallier_subject_from_openneuro(
+                                pnpl_root_path,
+                                need_meta_only_rks,
+                                include_raw_fif=False,
+                            )
+                            for rk in need_meta_only_rks:
+                                _, ev_rk, _ = _pallier_local_bids_paths(pnpl_root_path, rk)
+                                if ev_rk.is_file():
+                                    prematched_by_rk[rk] = (meta_only_sidecars[rk], ev_rk)
+                                else:
+                                    need_fetch_rks.append(rk)
+
                         if download and need_fetch_rks:
                             _prefetch_pallier_subject_from_openneuro(
-                                pnpl_root_path, need_fetch_rks
+                                pnpl_root_path,
+                                need_fetch_rks,
+                                include_raw_fif=True,
                             )
 
                         ready_rks: list[tuple[tuple[str, str, str, str], Path | None, Path]] = []

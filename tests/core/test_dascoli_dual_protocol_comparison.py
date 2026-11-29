@@ -244,7 +244,7 @@ def test_dual_protocol_yaml_configs_resolve_expected_contracts():
     assert cfg_b1["dataset"]["baseline_seconds"] == pytest.approx(0.5)
     assert cfg_b1["dataset"]["clamp"] == pytest.approx(5.0)
     assert cfg_b1["training"]["epochs"] == 50
-    assert cfg_b1["training"]["batch_size"] == 128
+    assert cfg_b1["training"]["batch_size"] == 64
     assert cfg_b1["training"]["learning_rate"] == pytest.approx(1.0e-4)
     assert cfg_b1["training"]["weight_decay"] == pytest.approx(0.0)
     assert cfg_b1["training"]["patience"] == 10
@@ -429,8 +429,267 @@ def test_dascoli_comparison_evaluator_end_to_end(tmp_path: Path, monkeypatch):
             )
             assert 0.0 <= row[f"{prefix}_spsw_top10"] <= 1.0
 
-    # 首个模型自身相对差值为 0
+    # 首个模型自身相对差值为 0，且分被试均值/SEM 与配对检验、分离式 test-freq 审计均齐备
     assert report["summary_table"][0]["v250_clean_top10_delta_vs_first"] == pytest.approx(0.0)
+    assert "v250_clean_subj_mean_top10" in report["summary_table"][0]
+    assert "v250_clean_subj_sem_top10" in report["summary_table"][0]
+    assert "v250_net_subj_mean_top10" in report["summary_table"][0]
+    assert "v250_spsw_subj_mean_top10" in report["summary_table"][0]
+
+    b1_clean_ps = report["models"]["B1_BrainModule"]["horizons"]["default"]["clean"]["V250"]["per_subject"]
+    assert b1_clean_ps["subject_count"] == 2
+    assert set(b1_clean_ps["by_subject"].keys()) == {"sub-01", "sub-02"}
+
+    paired = report["paired_subject_tests_vs_first"]
+    assert "B4_OursV1_Ch2" in paired
+    v250_paired = paired["B4_OursV1_Ch2"]["V250"]
+    assert v250_paired["baseline_model"] == "B1_BrainModule"
+    assert v250_paired["clean_macro_top10"]["total_subjects"] == 2
+    assert 0.0 <= v250_paired["clean_macro_top10"]["p_value_two_sided"] <= 1.0
+    assert v250_paired["net_macro_top10"]["total_subjects"] == 2
+    assert v250_paired["spsw_macro_top10"]["total_subjects"] == 2
+
+    audit_tf = report["audit_test_freq_vocab"]
+    assert audit_tf is not None
+    assert audit_tf["metadata"]["source"] == "eval_split_frequency_audit_only_not_for_primary_table"
+    assert len(audit_tf["summary_rows"]) == 2
+
     rendered = format_dascoli_comparison_table(report)
     assert "V250_Cln10" in rendered and "V50_SpSW10" in rendered
     assert "B1_BrainModule" in rendered and "B4_OursV1_Ch2" in rendered
+    assert "Per-Subject Paired Wilcoxon" in rendered
+    assert "Audit-Only Test-Freq" in rendered
+
+    # 关闭 test-freq 审计后应返回 None，主表不受影响
+    report_no_audit = run_dascoli_comparison_evaluation(
+        dataset="pallier2025_full",
+        event_table=dascoli_csv,
+        protocol_name="unit_test_dascoli_3s_no_audit",
+        model_specs=[("B1_BrainModule", ckpt_b1)],
+        split="test",
+        seed=0,
+        vocab_sizes=(250, 50),
+        shift_seconds=(-10.0,),
+        preroll_seconds=35.0,
+        min_gap_seconds=10.0,
+        eval_batch_size=32,
+        precision="fp32",
+        include_test_freq_vocab_audit=False,
+        require_cache=False,
+    )
+    assert report_no_audit["audit_test_freq_vocab"] is None
+
+
+def test_open_derived_signal_lru_cache_covers_full_58_subjects():
+    from braindecoding.data.word_window_dataset import open_derived_signal
+
+    assert open_derived_signal.cache_info().maxsize >= 522
+
+
+def test_resolve_subject_subset_allows_fallback_during_multibatch_cache(
+    tmp_path: Path, monkeypatch
+):
+    from braindecoding.training.workflow_runner import resolve_subject_subset
+
+    _make_synthetic_pallier_cache(tmp_path, num_subjects=2, num_runs=3)
+    monkeypatch.setenv("BRAINDECODING_CACHE_DIR", str(tmp_path))
+
+    # 训练/评估模式下严格受限于当前 events.csv 的 2 名被试
+    with pytest.raises(ValueError):
+        resolve_subject_subset(
+            "pallier2025_full", subjects="sub-16,sub-17", allow_fallback_subjects=False
+        )
+
+    # 缓存物化模式下允许分批请求尚未写入 events.csv 的被试及全量 58 被试
+    batch2 = resolve_subject_subset(
+        "pallier2025_full", subjects="sub-16,sub-17", allow_fallback_subjects=True
+    )
+    assert batch2["subjects"] == ["sub-16", "sub-17"]
+
+    full_spec = resolve_subject_subset(
+        "pallier2025_full", subjects="all", allow_fallback_subjects=True
+    )
+    assert full_spec["subject_count"] == 58
+    assert full_spec["subset_tag"] == "all-n58"
+
+
+def test_cli_cache_parses_repeatable_exclude_run_keys_and_bad_run_constants():
+    from braindecoding.cli import build_parser
+    from braindecoding.data.pnpl_dataset_adapter import PALLIER2025_DASCOLI_BAD_RUN_KEYS
+
+    assert len(PALLIER2025_DASCOLI_BAD_RUN_KEYS) == 5
+    assert ("21", "01", "listen", "08") in PALLIER2025_DASCOLI_BAD_RUN_KEYS
+    assert ("23", "01", "listen", "01") in PALLIER2025_DASCOLI_BAD_RUN_KEYS
+    assert ("23", "01", "listen", "04") in PALLIER2025_DASCOLI_BAD_RUN_KEYS
+
+    args = build_parser().parse_args(
+        [
+            "cache",
+            "--dataset",
+            "pallier2025_full",
+            "--exclude-run-key",
+            "21,01,listen,08",
+            "--exclude-run-key",
+            "23,01,listen,01",
+        ]
+    )
+    assert args.exclude_run_key == ["21,01,listen,08", "23,01,listen,01"]
+
+
+def test_pallier_fast_direct_reuses_npy_with_metadata_only_prefetch(
+    tmp_path: Path, monkeypatch
+):
+    from braindecoding.data import pnpl_dataset_adapter as adapter
+    from braindecoding.data.derived_cache import sha256_file
+
+    pnpl_root = tmp_path / "raw_pnpl"
+    out_root = tmp_path / "derived_pallier"
+    meg_dir = out_root / "signals" / "meg_50hz" / "sub-01"
+    meg_dir.mkdir(parents=True, exist_ok=True)
+
+    # 预先写入匹配哈希的 50Hz .npy + sidecar（模拟从旧 n10 归档或云盘断点恢复，本地无 events.tsv 与 FIF）
+    stem = adapter.recording_signal_stem("pallier2025_full", ("01", "01", "listen", "01"))
+    arr = np.zeros((4, 500), dtype=np.float32)
+    npy_path = meg_dir / f"{stem}.npy"
+    np.save(npy_path, arr)
+    sidecar = {
+        "source_first_samp": 0,
+        "source_sampling_rate_hz": 1000.0,
+        "output_sampling_rate_hz": 50.0,
+        "output_sample_count": 500,
+        "channel_count": 4,
+        "channel_names": [f"MEG{i:04d}" for i in range(4)],
+        "channel_types": ["mag"] * 4,
+        "channel_names_sha256": "dummy",
+        "sensor_xyz": None,
+        "shape": [4, 500],
+        "dtype": "float32",
+        "output_sha256": sha256_file(npy_path),
+        "signal_relpath": f"sub-01/{stem}.npy",
+        "preprocessing": {
+            "filter_low_hz": adapter.FILTER_LOW_HZ,
+            "filter_high_hz": adapter.FILTER_HIGH_HZ,
+            "scaler": "RobustScaler",
+            "pnpl_standardize": False,
+        },
+    }
+    (meg_dir / f"{stem}.json").write_text(json.dumps(sidecar), encoding="utf-8")
+
+    prefetch_calls: list[tuple[list[tuple[str, str, str, str]], bool]] = []
+
+    def _fake_prefetch(root: Path, run_keys, *, include_raw_fif: bool = True):
+        prefetch_calls.append((list(run_keys), bool(include_raw_fif)))
+        for rk in run_keys:
+            _, ev_path, _ = adapter._pallier_local_bids_paths(root, rk)
+            ev_path.parent.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame(
+                {
+                    "onset": [1.0, 2.0, 3.0],
+                    "duration": [0.3, 0.3, 0.3],
+                    "trial_type": ["word", "word", "word"],
+                    "stimulus": ["le", "petit", "prince"],
+                    "sequence_id": [0, 0, 0],
+                }
+            ).to_csv(ev_path, sep="\t", index=False)
+
+    def _forbid_open_pnpl(*args, **kwargs):
+        raise AssertionError("复用已有 .npy 时绝不应回退至 open_pnpl_dataset 联网下载")
+
+    monkeypatch.setattr(adapter, "_prefetch_pallier_subject_from_openneuro", _fake_prefetch)
+    monkeypatch.setattr(adapter, "open_pnpl_dataset", _forbid_open_pnpl)
+
+    report = adapter.materialize_pnpl_dataset(
+        "pallier2025_full",
+        pnpl_root,
+        out_root,
+        subjects=["sub-01"],
+        runs=["01"],
+        download=True,
+        cleanup_raw=True,
+        show_progress=False,
+    )
+
+    assert prefetch_calls == [([("01", "01", "listen", "01")], False)]
+    assert report["reused_recordings"] == 1
+    assert report["materialized_recordings"] == 0
+    assert (out_root / "events" / "events.csv").is_file()
+
+
+def test_cache_archive_unpack_switches_archives_without_false_fast_skip(tmp_path: Path):
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "cache_archive.py"
+    spec = importlib.util.spec_from_file_location("cache_archive_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    src_n10 = tmp_path / "src_n10"
+    (src_n10 / "pallier2025_full" / "events").mkdir(parents=True)
+    (src_n10 / "pallier2025_full" / "events" / "events.csv").write_text("a\n1\n", encoding="utf-8")
+
+    src_n58 = tmp_path / "src_n58"
+    (src_n58 / "pallier2025_full" / "events").mkdir(parents=True)
+    (src_n58 / "pallier2025_full" / "events" / "events.csv").write_text("a\n1\n2\n3\n", encoding="utf-8")
+    (src_n58 / "pallier2025_full" / "signals").mkdir(parents=True)
+    (src_n58 / "pallier2025_full" / "signals" / "sub58.npy").write_bytes(b"1234567890")
+
+    tar_n10 = tmp_path / "features_pallier2025_full.tar"
+    tar_n58 = tmp_path / "features_pallier2025_full_n58.tar"
+    mod.pack_cache(cache_dir=src_n10, archive=tar_n10, modality="pallier2025_full", show_progress=False)
+    mod.pack_cache(cache_dir=src_n58, archive=tar_n58, modality="pallier2025_full", show_progress=False)
+
+    dest = tmp_path / "local_cache"
+    rep1 = mod.unpack_cache(
+        archive=tar_n10, cache_dir=dest, modality="pallier2025_full", skip_existing=True, show_progress=False
+    )
+    assert rep1["extracted_files"] >= 2
+
+    # 切换解包 n58 归档时，不能因旧 _archive_manifest.json 误跳过
+    rep2 = mod.unpack_cache(
+        archive=tar_n58, cache_dir=dest, modality="pallier2025_full", skip_existing=True, show_progress=False
+    )
+    assert rep2["extracted_files"] >= 2
+    assert (dest / "pallier2025_full" / "signals" / "sub58.npy").is_file()
+
+    # 再次解包同一 n58 归档应命中秒级 fast skip
+    rep3 = mod.unpack_cache(
+        archive=tar_n58, cache_dir=dest, modality="pallier2025_full", skip_existing=True, show_progress=False
+    )
+    assert rep3["extracted_files"] == 0
+    assert rep3["skipped_files"] >= 3
+
+
+def test_train_pallier_notebook_stage_e_contracts():
+    nb_path = Path(__file__).resolve().parents[2] / "scripts" / "colab" / "train_pallier.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    cells_by_id = {c.get("id"): c for c in nb["cells"]}
+    expected_ids = [
+        "pal-stage-e-md",
+        "pal-e1-cache-n58-resumable",
+        "pal-e2-gpu-unpack-split",
+        "pal-e3-protocol-b-n58",
+        "pal-e4-protocol-a-n58",
+    ]
+    for cid in expected_ids:
+        assert cid in cells_by_id, f"缺少 Stage E cell: {cid}"
+
+    for cid in expected_ids[1:]:
+        src = "".join(cells_by_id[cid]["source"])
+        assert src.startswith("%%shell\n")
+        assert "PYTHONUNBUFFERED=1" in src
+        assert "all-n10" not in src
+
+    e1_src = "".join(cells_by_id["pal-e1-cache-n58-resumable"]["source"])
+    for bad in ("21,01,listen,08", "23,01,listen,01", "23,01,listen,02", "23,01,listen,03", "23,01,listen,04"):
+        assert bad in e1_src
+    assert "features_pallier2025_full_n58.tar" in e1_src
+    assert "_staging_pallier_n58" in e1_src
+
+    e3_src = "".join(cells_by_id["pal-e3-protocol-b-n58"]["source"])
+    assert "pallier2025_n58_protocol_b_dascoli_compare_seed0.json" in e3_src
+    assert "BRAINDECODING_RESULTS_DIR=/content/drive/MyDrive/BrainDecoding_v2/runs" in e3_src
+
+    e4_src = "".join(cells_by_id["pal-e4-protocol-a-n58"]["source"])
+    assert "pallier2025_n58_protocol_a_dascoli_compare_seed0.json" in e4_src
+    assert "BRAINDECODING_RESULTS_DIR=/content/drive/MyDrive/BrainDecoding_v2/runs" in e4_src

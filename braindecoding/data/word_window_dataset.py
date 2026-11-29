@@ -177,7 +177,8 @@ def pallier_legacy_signal_paths(
     return signal_path, signal_path.with_suffix(".json")
 
 
-@lru_cache(maxsize=256)
+# 58 被试 × 9 run = 522 条记录；缓存上限须大于全量记录数以防跨被试批采样触发高频 mmap 抖动。
+@lru_cache(maxsize=1024)
 def open_derived_signal(path: str) -> np.ndarray:
     """只读 mmap 打开 50 Hz 连续派生 MEG 信号，避免 DataLoader 反复整文件载入。"""
     return np.load(path, mmap_mode="r")

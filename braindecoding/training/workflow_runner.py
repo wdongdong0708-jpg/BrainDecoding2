@@ -248,9 +248,17 @@ def resolve_subject_subset(
     subject: str | None = None,
     num_subjects: int | None = None,
     subjects: str | Iterable[str] | None = None,
+    allow_fallback_subjects: bool = False,
 ) -> dict:
     """解析受试者子集参数，返回标准有序受试者列表、独立子集标签与元数据。"""
     canonical = canonical_subjects_for_dataset(dataset)
+    if allow_fallback_subjects:
+        fallback = _FALLBACK_SUBJECTS.get(dataset, ())
+        merged_subjects: list[str] = list(fallback) if fallback else list(canonical)
+        for subj_id in canonical:
+            if subj_id not in merged_subjects:
+                merged_subjects.append(subj_id)
+        canonical = tuple(merged_subjects)
     explicit_modes = sum(
         [
             bool(subject and str(subject).strip().lower() != "all"),
@@ -688,7 +696,11 @@ def build_workflow_config(
     seed = int(seed)
 
     subset_spec = resolve_subject_subset(
-        dataset, subject=subject, num_subjects=num_subjects, subjects=subjects
+        dataset,
+        subject=subject,
+        num_subjects=num_subjects,
+        subjects=subjects,
+        allow_fallback_subjects=(str(mode) == "cache"),
     )
 
     settings = load_yaml_with_extends(CONFIG_PATH)
@@ -1654,6 +1666,7 @@ def run_cache_workflow(
     runs: str | Sequence[str] | None = None,
     tasks: str | Sequence[str] | None = None,
     include_run_keys: Sequence[str | Sequence[str]] | None = None,
+    exclude_run_keys: Sequence[str | Sequence[str]] | None = None,
     download: bool = True,
     cleanup_raw: bool = False,
     mne_n_jobs: int = 1,
@@ -1673,6 +1686,7 @@ def run_cache_workflow(
     parsed_runs = _split_csv_arg(runs)
     parsed_tasks = _split_csv_arg(tasks)
     parsed_run_keys = _parse_run_keys_arg(include_run_keys)
+    parsed_exclude_run_keys = _parse_run_keys_arg(exclude_run_keys)
     resolved_corpus = (
         str(corpus).strip() if corpus is not None and str(corpus).strip() else None
     )
@@ -1684,6 +1698,7 @@ def run_cache_workflow(
             parsed_runs,
             parsed_tasks,
             parsed_run_keys,
+            parsed_exclude_run_keys,
         )
     )
 
@@ -1705,13 +1720,25 @@ def run_cache_workflow(
 
         import pandas as pd
 
+        existing_event_subjects: set[str] = set()
+        if event_path.is_file():
+            try:
+                existing_event_subjects = set(
+                    extract_ordered_subjects(
+                        pd.read_csv(event_path, usecols=["受试者"], keep_default_na=False)
+                    )
+                )
+            except Exception:
+                existing_event_subjects = set()
+        missing_requested_subjects = bool(set(selected_subjects) - existing_event_subjects)
+
         pnpl_materialization = None
         if ds_name == "pallier2025":
             if force or not event_path.is_file():
                 from braindecoding.data.dataset_builder import build_dataset
 
                 build_dataset("pallier2025", events=True, force=force)
-        elif force or not event_path.is_file() or has_pnpl_filter:
+        elif force or not event_path.is_file() or has_pnpl_filter or missing_requested_subjects:
             from braindecoding.data.pnpl_dataset_adapter import (
                 materialize_pnpl_dataset,
             )
@@ -1725,7 +1752,13 @@ def run_cache_workflow(
             explicit_subject_filter = (
                 (subject is not None and str(subject).strip().lower() != "all")
                 or num_subjects is not None
-                or subjects is not None
+                or (
+                    subjects is not None
+                    and not (
+                        isinstance(subjects, str)
+                        and subjects.strip().lower() == "all"
+                    )
+                )
             )
             pnpl_subjects = list(selected_subjects) if explicit_subject_filter else None
             pnpl_output_root = event_path.parents[1]
@@ -1740,6 +1773,7 @@ def run_cache_workflow(
                 runs=parsed_runs,
                 tasks=parsed_tasks,
                 include_run_keys=parsed_run_keys,
+                exclude_run_keys=parsed_exclude_run_keys,
                 download=bool(download),
                 cleanup_raw=bool(cleanup_raw),
                 force=bool(force),
@@ -1747,6 +1781,9 @@ def run_cache_workflow(
                 show_progress=bool(show_progress),
             )
             # 物化完成后按真实 events.csv 重新解析动态受试者列表
+            discovered_after = canonical_subjects_for_dataset(
+                ds_name, event_table_path=event_path
+            )
             cfg, subset_spec = build_workflow_config(
                 ds_name,
                 stage=None if config_path is not None else "word",
@@ -1757,7 +1794,9 @@ def run_cache_workflow(
                 mode="cache",
                 config_path=config_path if len(datasets) == 1 else None,
             )
-            selected_subjects = subset_spec["subjects"]
+            selected_subjects = [
+                s for s in subset_spec["subjects"] if s in set(discovered_after)
+            ] or list(discovered_after)
             event_path = Path(cfg["cache"]["event_table"])
         frames = [
             meg_word_task.load_event_table(

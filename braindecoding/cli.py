@@ -913,6 +913,7 @@ def _workflow_cache(args) -> int:
         runs=getattr(args, "runs", None),
         tasks=getattr(args, "tasks", None),
         include_run_keys=getattr(args, "include_run_key", None),
+        exclude_run_keys=getattr(args, "exclude_run_key", None),
         download=not bool(getattr(args, "no_download", False)),
         cleanup_raw=bool(getattr(args, "cleanup_raw", False)),
         mne_n_jobs=int(getattr(args, "mne_n_jobs", 1)),
@@ -1155,6 +1156,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=None,
         help="可选精确指定 PNPL run_key（可重复传入，格式 sub,ses,task,run，如 0,1,Sherlock1,1）",
+    )
+    cache_cmd.add_argument(
+        "--exclude-run-key",
+        action="append",
+        default=None,
+        help="可选排除指定 PNPL run_key（可重复传入，格式 sub,ses,task,run，如 21,01,listen,08）",
     )
     cache_cmd.add_argument(
         "--no-download",
