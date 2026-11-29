@@ -377,8 +377,13 @@ def test_dascoli_comparison_evaluator_end_to_end(tmp_path: Path, monkeypatch):
     }
 
     ckpt_b1 = tmp_path / "b1.ckpt"
+    ckpt_b4_noshift = tmp_path / "b4_noshift.ckpt"
     ckpt_b4 = tmp_path / "b4.ckpt"
-    for ckpt_path, m_cfg in ((ckpt_b1, model_cfg_b1), (ckpt_b4, model_cfg_b4)):
+    for ckpt_path, m_cfg in (
+        (ckpt_b1, model_cfg_b1),
+        (ckpt_b4_noshift, model_cfg_b4),
+        (ckpt_b4, model_cfg_b4),
+    ):
         model = build_brain_embedding_model(
             probe_ds.channel_count, probe_ds.channel_positions, 2, m_cfg
         )
@@ -405,7 +410,11 @@ def test_dascoli_comparison_evaluator_end_to_end(tmp_path: Path, monkeypatch):
         dataset="pallier2025_full",
         event_table=dascoli_csv,
         protocol_name="unit_test_dascoli_3s",
-        model_specs=[("B1_BrainModule", ckpt_b1), ("B4_OursV1_Ch2", ckpt_b4)],
+        model_specs=[
+            ("B1_BrainModule", ckpt_b1),
+            ("B4_V1_NoShift", ckpt_b4_noshift),
+            ("B4_OursV1_Ch2", ckpt_b4),
+        ],
         split="test",
         seed=0,
         vocab_sizes=(250, 50),
@@ -418,7 +427,7 @@ def test_dascoli_comparison_evaluator_end_to_end(tmp_path: Path, monkeypatch):
     )
 
     assert report["window_seconds"] == pytest.approx(3.0)
-    assert len(report["summary_table"]) == 2
+    assert len(report["summary_table"]) == 3
     assert set(report["vocabularies"].keys()) == {"V250", "V50"}
     for row in report["summary_table"]:
         for prefix in ("v250", "v50"):
@@ -429,7 +438,7 @@ def test_dascoli_comparison_evaluator_end_to_end(tmp_path: Path, monkeypatch):
             )
             assert 0.0 <= row[f"{prefix}_spsw_top10"] <= 1.0
 
-    # 首个模型自身相对差值为 0，且分被试均值/SEM 与配对检验、分离式 test-freq 审计均齐备
+    # 首个模型自身相对差值为 0，且分被试均值/SEM 与配对检验、两两消融、分离式 test-freq 审计均齐备
     assert report["summary_table"][0]["v250_clean_top10_delta_vs_first"] == pytest.approx(0.0)
     assert "v250_clean_subj_mean_top10" in report["summary_table"][0]
     assert "v250_clean_subj_sem_top10" in report["summary_table"][0]
@@ -441,7 +450,7 @@ def test_dascoli_comparison_evaluator_end_to_end(tmp_path: Path, monkeypatch):
     assert set(b1_clean_ps["by_subject"].keys()) == {"sub-01", "sub-02"}
 
     paired = report["paired_subject_tests_vs_first"]
-    assert "B4_OursV1_Ch2" in paired
+    assert set(paired.keys()) == {"B4_V1_NoShift", "B4_OursV1_Ch2"}
     v250_paired = paired["B4_OursV1_Ch2"]["V250"]
     assert v250_paired["baseline_model"] == "B1_BrainModule"
     assert v250_paired["clean_macro_top10"]["total_subjects"] == 2
@@ -449,15 +458,26 @@ def test_dascoli_comparison_evaluator_end_to_end(tmp_path: Path, monkeypatch):
     assert v250_paired["net_macro_top10"]["total_subjects"] == 2
     assert v250_paired["spsw_macro_top10"]["total_subjects"] == 2
 
+    pairwise = report["paired_subject_tests_pairwise"]
+    ablation_key = "B4_OursV1_Ch2 vs B4_V1_NoShift"
+    assert ablation_key in pairwise
+    assert pairwise[ablation_key]["target_model"] == "B4_OursV1_Ch2"
+    assert pairwise[ablation_key]["baseline_model"] == "B4_V1_NoShift"
+    assert pairwise[ablation_key]["metrics"]["V250"]["clean_macro_top10"]["total_subjects"] == 2
+    assert pairwise[ablation_key]["metrics"]["V250"]["net_macro_top10"]["total_subjects"] == 2
+    assert pairwise[ablation_key]["metrics"]["V250"]["spsw_macro_top10"]["total_subjects"] == 2
+
     audit_tf = report["audit_test_freq_vocab"]
     assert audit_tf is not None
     assert audit_tf["metadata"]["source"] == "eval_split_frequency_audit_only_not_for_primary_table"
-    assert len(audit_tf["summary_rows"]) == 2
+    assert len(audit_tf["summary_rows"]) == 3
 
     rendered = format_dascoli_comparison_table(report)
     assert "V250_Cln10" in rendered and "V50_SpSW10" in rendered
-    assert "B1_BrainModule" in rendered and "B4_OursV1_Ch2" in rendered
-    assert "Per-Subject Paired Wilcoxon" in rendered
+    assert "B1_BrainModule" in rendered and "B4_V1_NoShift" in rendered and "B4_OursV1_Ch2" in rendered
+    assert "Per-Subject Paired Wilcoxon vs First Model" in rendered
+    assert "Per-Subject Paired Wilcoxon (Pairwise Ablations)" in rendered
+    assert ablation_key in rendered
     assert "Audit-Only Test-Freq" in rendered
 
     # 关闭 test-freq 审计后应返回 None，主表不受影响
@@ -660,6 +680,55 @@ def test_cache_archive_unpack_switches_archives_without_false_fast_skip(tmp_path
     assert rep3["skipped_files"] >= 3
 
 
+def test_cli_no_siamese_debiased_disables_shifted_branch_while_keeping_preextract():
+    from braindecoding.cli import build_parser
+
+    parser = build_parser()
+    args_default = parser.parse_args(
+        [
+            "train",
+            "--config",
+            "configs/training/siamese_debiased/pallier2025_full_dascoli_salience_additive_context.yaml",
+        ]
+    )
+    assert args_default.siamese_debiased is None
+
+    args_off = parser.parse_args(
+        [
+            "train",
+            "--config",
+            "configs/training/siamese_debiased/pallier2025_full_dascoli_salience_additive_context.yaml",
+            "--no-siamese-debiased",
+        ]
+    )
+    assert args_off.siamese_debiased is False
+
+    args_on = parser.parse_args(
+        [
+            "train",
+            "--config",
+            "configs/training/siamese_debiased/pallier2025_full_dascoli_salience_additive_context.yaml",
+            "--siamese-debiased",
+        ]
+    )
+    assert args_on.siamese_debiased is True
+
+    for cfg_path in (
+        "configs/training/siamese_debiased/pallier2025_full_dascoli_salience_additive_context.yaml",
+        "configs/training/siamese_debiased/pallier2025_full_salience_additive_context.yaml",
+    ):
+        cfg_noshift, _ = build_workflow_config(
+            "pallier2025_full",
+            config_path=cfg_path,
+            seed=0,
+            siamese_debiased=False,
+        )
+        assert cfg_noshift["siamese_debiased"]["enabled"] is False
+        assert cfg_noshift["siamese_debiased"]["preextract_frozen_cnn"] is True
+        assert cfg_noshift["model"]["transformer"]["architecture"] == "salience_gated_additive"
+        assert cfg_noshift["training"]["freeze_brain_encoder_epochs"] >= cfg_noshift["training"]["epochs"]
+
+
 def test_train_pallier_notebook_stage_e_contracts():
     nb_path = Path(__file__).resolve().parents[2] / "scripts" / "colab" / "train_pallier.ipynb"
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
@@ -668,11 +737,15 @@ def test_train_pallier_notebook_stage_e_contracts():
         "pal-stage-e-md",
         "pal-e1-cache-n58-resumable",
         "pal-e2-gpu-unpack-split",
-        "pal-e3-protocol-b-n58",
-        "pal-e4-protocol-a-n58",
+        "pal-e3-train-protocol-b-n58",
+        "pal-e4-train-protocol-a-n58",
+        "pal-e5-eval-all-n58",
     ]
     for cid in expected_ids:
         assert cid in cells_by_id, f"缺少 Stage E cell: {cid}"
+
+    # 统一评估单元格必须是整个 Notebook 的最后一个 Cell
+    assert nb["cells"][-1].get("id") == "pal-e5-eval-all-n58"
 
     for cid in expected_ids[1:]:
         src = "".join(cells_by_id[cid]["source"])
@@ -686,10 +759,28 @@ def test_train_pallier_notebook_stage_e_contracts():
     assert "features_pallier2025_full_n58.tar" in e1_src
     assert "_staging_pallier_n58" in e1_src
 
-    e3_src = "".join(cells_by_id["pal-e3-protocol-b-n58"]["source"])
-    assert "pallier2025_n58_protocol_b_dascoli_compare_seed0.json" in e3_src
+    e3_src = "".join(cells_by_id["pal-e3-train-protocol-b-n58"]["source"])
+    assert "proto_b_dascoli_b4_v1_noshift" in e3_src
+    assert "--no-siamese-debiased" in e3_src
+    assert "evaluate_dascoli_comparison.py" not in e3_src
     assert "BRAINDECODING_RESULTS_DIR=/content/drive/MyDrive/BrainDecoding_v2/runs" in e3_src
 
-    e4_src = "".join(cells_by_id["pal-e4-protocol-a-n58"]["source"])
-    assert "pallier2025_n58_protocol_a_dascoli_compare_seed0.json" in e4_src
+    e4_src = "".join(cells_by_id["pal-e4-train-protocol-a-n58"]["source"])
+    assert "proto_a_v1_noshift" in e4_src
+    assert "--no-siamese-debiased" in e4_src
+    assert "evaluate_dascoli_comparison.py" not in e4_src
     assert "BRAINDECODING_RESULTS_DIR=/content/drive/MyDrive/BrainDecoding_v2/runs" in e4_src
+
+    e5_src = "".join(cells_by_id["pal-e5-eval-all-n58"]["source"])
+    for token in (
+        "evaluate_dascoli_comparison.py",
+        "B1_BrainModule",
+        "B4_V1_NoShift",
+        "B4_OursV1_Ch2",
+        "R1_WordOnly",
+        "A_V1_NoShift",
+        "A_OursV1_Ch2",
+        "pallier2025_n58_protocol_b_dascoli_compare_seed0.json",
+        "pallier2025_n58_protocol_a_dascoli_compare_seed0.json",
+    ):
+        assert token in e5_src

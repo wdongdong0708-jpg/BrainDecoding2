@@ -973,68 +973,92 @@ def run_dascoli_comparison_evaluation(
                     else None
                 )
 
-    # 收集每个 (model, horizon) 的受试者级映射，执行配对 Wilcoxon 检验（对比首模型）
+    # 收集每个 (model, horizon) 的受试者级映射，执行配对 Wilcoxon 检验（首模型基准 + 全部两两消融对）
     flat_horizons: list[tuple[str, Mapping[str, Any]]] = []
     for m_label, m_obj in models_report.items():
         for h_name, h_obj in m_obj["horizons"].items():
             row_label = m_label if h_name == "default" else f"{m_label} [{h_name}]"
             flat_horizons.append((row_label, h_obj))
 
+    def _compare_pair_horizons(
+        cmp_h: Mapping[str, Any],
+        base_h: Mapping[str, Any],
+        base_label: str,
+    ) -> dict[str, dict[str, Any]]:
+        per_vocab_tests: dict[str, dict[str, Any]] = {}
+        for v_size in resolved_vocab_sizes:
+            vk = f"V{int(v_size)}"
+            vk_tests: dict[str, Any] = {"baseline_model": base_label}
+            base_cln_ps = (base_h["clean"][vk].get("per_subject") or {}).get(
+                "by_subject"
+            )
+            cmp_cln_ps = (cmp_h["clean"][vk].get("per_subject") or {}).get(
+                "by_subject"
+            )
+            if base_cln_ps and cmp_cln_ps:
+                vk_tests["clean_macro_top10"] = _compute_paired_wilcoxon(
+                    {k: v["macro_top10"] for k, v in cmp_cln_ps.items()},
+                    {k: v["macro_top10"] for k, v in base_cln_ps.items()},
+                )
+            base_sh_ps = (
+                (base_h.get("shifted_aggregate") or {})
+                .get(vk, {})
+                .get("per_subject")
+                or {}
+            ).get("by_subject")
+            cmp_sh_ps = (
+                (cmp_h.get("shifted_aggregate") or {})
+                .get(vk, {})
+                .get("per_subject")
+                or {}
+            ).get("by_subject")
+            if base_sh_ps and cmp_sh_ps:
+                vk_tests["net_macro_top10"] = _compute_paired_wilcoxon(
+                    {k: v["net_macro_top10"] for k, v in cmp_sh_ps.items()},
+                    {k: v["net_macro_top10"] for k, v in base_sh_ps.items()},
+                )
+            base_sp_ps = (
+                ((base_h.get("spliced_same_word") or {}).get("metrics") or {})
+                .get(vk, {})
+                .get("per_subject")
+                or {}
+            ).get("by_subject")
+            cmp_sp_ps = (
+                ((cmp_h.get("spliced_same_word") or {}).get("metrics") or {})
+                .get(vk, {})
+                .get("per_subject")
+                or {}
+            ).get("by_subject")
+            if base_sp_ps and cmp_sp_ps:
+                vk_tests["spsw_macro_top10"] = _compute_paired_wilcoxon(
+                    {k: v["macro_top10"] for k, v in cmp_sp_ps.items()},
+                    {k: v["macro_top10"] for k, v in base_sp_ps.items()},
+                )
+            per_vocab_tests[vk] = vk_tests
+        return per_vocab_tests
+
     paired_subject_tests_vs_first: dict[str, dict[str, dict[str, Any]]] = {}
+    paired_subject_tests_pairwise: dict[str, dict[str, Any]] = {}
     if len(flat_horizons) >= 2:
-        base_label, base_h = flat_horizons[0]
+        first_label, first_h = flat_horizons[0]
         for cmp_label, cmp_h in flat_horizons[1:]:
-            per_vocab_tests: dict[str, dict[str, Any]] = {}
-            for v_size in resolved_vocab_sizes:
-                vk = f"V{int(v_size)}"
-                vk_tests: dict[str, Any] = {"baseline_model": base_label}
-                base_cln_ps = (base_h["clean"][vk].get("per_subject") or {}).get(
-                    "by_subject"
-                )
-                cmp_cln_ps = (cmp_h["clean"][vk].get("per_subject") or {}).get(
-                    "by_subject"
-                )
-                if base_cln_ps and cmp_cln_ps:
-                    vk_tests["clean_macro_top10"] = _compute_paired_wilcoxon(
-                        {k: v["macro_top10"] for k, v in cmp_cln_ps.items()},
-                        {k: v["macro_top10"] for k, v in base_cln_ps.items()},
-                    )
-                base_sh_ps = (
-                    (base_h.get("shifted_aggregate") or {})
-                    .get(vk, {})
-                    .get("per_subject")
-                    or {}
-                ).get("by_subject")
-                cmp_sh_ps = (
-                    (cmp_h.get("shifted_aggregate") or {})
-                    .get(vk, {})
-                    .get("per_subject")
-                    or {}
-                ).get("by_subject")
-                if base_sh_ps and cmp_sh_ps:
-                    vk_tests["net_macro_top10"] = _compute_paired_wilcoxon(
-                        {k: v["net_macro_top10"] for k, v in cmp_sh_ps.items()},
-                        {k: v["net_macro_top10"] for k, v in base_sh_ps.items()},
-                    )
-                base_sp_ps = (
-                    ((base_h.get("spliced_same_word") or {}).get("metrics") or {})
-                    .get(vk, {})
-                    .get("per_subject")
-                    or {}
-                ).get("by_subject")
-                cmp_sp_ps = (
-                    ((cmp_h.get("spliced_same_word") or {}).get("metrics") or {})
-                    .get(vk, {})
-                    .get("per_subject")
-                    or {}
-                ).get("by_subject")
-                if base_sp_ps and cmp_sp_ps:
-                    vk_tests["spsw_macro_top10"] = _compute_paired_wilcoxon(
-                        {k: v["macro_top10"] for k, v in cmp_sp_ps.items()},
-                        {k: v["macro_top10"] for k, v in base_sp_ps.items()},
-                    )
-                per_vocab_tests[vk] = vk_tests
-            paired_subject_tests_vs_first[cmp_label] = per_vocab_tests
+            paired_subject_tests_vs_first[cmp_label] = _compare_pair_horizons(
+                cmp_h, first_h, first_label
+            )
+        for i in range(len(flat_horizons)):
+            base_label, base_h = flat_horizons[i]
+            for j in range(i + 1, len(flat_horizons)):
+                cmp_label, cmp_h = flat_horizons[j]
+                pair_key = f"{cmp_label} vs {base_label}"
+                paired_subject_tests_pairwise[pair_key] = {
+                    "target_model": cmp_label,
+                    "baseline_model": base_label,
+                    "metrics": (
+                        paired_subject_tests_vs_first[cmp_label]
+                        if i == 0
+                        else _compare_pair_horizons(cmp_h, base_h, base_label)
+                    ),
+                }
 
     audit_test_freq_report: dict[str, Any] | None = None
     if audit_test_freq_meta is not None:
@@ -1080,6 +1104,7 @@ def run_dascoli_comparison_evaluation(
         "min_gap_seconds": float(min_gap_seconds),
         "summary_table": summary_rows,
         "paired_subject_tests_vs_first": paired_subject_tests_vs_first,
+        "paired_subject_tests_pairwise": paired_subject_tests_pairwise,
         "audit_test_freq_vocab": audit_test_freq_report,
         "models": models_report,
     }
@@ -1135,29 +1160,48 @@ def format_dascoli_comparison_table(report: Mapping[str, Any]) -> str:
             )
         lines.append(" | ".join(cells))
 
+    def _format_wilcoxon_parts(per_vk: Mapping[str, Any]) -> list[str]:
+        parts: list[str] = []
+        for vk in vocabs:
+            vk_obj = per_vk.get(vk) or {}
+            for metric_key, short in (
+                ("clean_macro_top10", "Cln"),
+                ("net_macro_top10", "Net"),
+                ("spsw_macro_top10", "SpSW"),
+            ):
+                stat = vk_obj.get(metric_key)
+                if not isinstance(stat, Mapping) or not stat.get("total_subjects"):
+                    continue
+                p_two = float(stat["p_value_two_sided"])
+                parts.append(
+                    f"{vk}.{short} {stat['mean_diff']*100:+.2f}±{stat['sem_diff']*100:.2f}pp "
+                    f"({stat['positive_subjects']}/{stat['total_subjects']}>0, p={p_two:.2e})"
+                )
+        return parts
+
     paired = report.get("paired_subject_tests_vs_first") or {}
     if paired:
         lines.append("")
         lines.append("--- Per-Subject Paired Wilcoxon vs First Model ---")
         for cmp_label, per_vk in paired.items():
-            parts: list[str] = []
-            for vk in vocabs:
-                vk_obj = per_vk.get(vk) or {}
-                for metric_key, short in (
-                    ("clean_macro_top10", "Cln"),
-                    ("net_macro_top10", "Net"),
-                    ("spsw_macro_top10", "SpSW"),
-                ):
-                    stat = vk_obj.get(metric_key)
-                    if not isinstance(stat, Mapping) or not stat.get("total_subjects"):
-                        continue
-                    p_two = float(stat["p_value_two_sided"])
-                    parts.append(
-                        f"{vk}.{short} {stat['mean_diff']*100:+.2f}±{stat['sem_diff']*100:.2f}pp "
-                        f"({stat['positive_subjects']}/{stat['total_subjects']}>0, p={p_two:.2e})"
-                    )
+            parts = _format_wilcoxon_parts(per_vk)
             if parts:
                 lines.append(f"  {cmp_label}: " + " | ".join(parts))
+
+    pairwise = report.get("paired_subject_tests_pairwise") or {}
+    first_model_name = str(rows[0]["model"]) if rows else None
+    extra_pairs = [
+        (pair_key, pair_obj)
+        for pair_key, pair_obj in pairwise.items()
+        if isinstance(pair_obj, Mapping)
+        and pair_obj.get("baseline_model") != first_model_name
+    ]
+    if extra_pairs:
+        lines.append("--- Per-Subject Paired Wilcoxon (Pairwise Ablations) ---")
+        for pair_key, pair_obj in extra_pairs:
+            parts = _format_wilcoxon_parts(pair_obj.get("metrics") or {})
+            if parts:
+                lines.append(f"  {pair_key}: " + " | ".join(parts))
 
     audit_tf = report.get("audit_test_freq_vocab")
     if isinstance(audit_tf, Mapping) and audit_tf.get("summary_rows"):

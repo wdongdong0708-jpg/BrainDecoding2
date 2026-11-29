@@ -571,9 +571,16 @@ def _add_training_workflow_args(
     )
     parser.add_argument(
         "--siamese-debiased",
+        dest="siamese_debiased",
         action="store_true",
         default=None,
         help="启用孪生共模抵消（Siamese Common-Mode Rejection）+ 错位零化正则（Shift-Null Regularization）与冻结 CNN 特征预提取极速训练",
+    )
+    parser.add_argument(
+        "--no-siamese-debiased",
+        dest="siamese_debiased",
+        action="store_false",
+        help="显式关闭 YAML 中启用的孪生错位分支与去偏正则（配合 preextract_frozen_cnn=true 执行纯 Clean 冻结 CNN 单变量消融）",
     )
     parser.add_argument(
         "--debias-mode",

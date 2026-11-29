@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-10-17T17:42:27Z",
-  "updated_at": "2026-11-29T12:28:37Z",
+  "updated_at": "2026-11-29T14:33:27Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -29,9 +29,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "cccc5161cae3e346a71879b5bd37fc0a2724ef68eb775128401e810a3311f863",
-      "size": 47613,
-      "normalized_sha256": "cccc5161cae3e346a71879b5bd37fc0a2724ef68eb775128401e810a3311f863"
+      "sha256": "e432916d9446bf8614680ceb42417fa17a9a43f5eb75c53f028560ff73d0586e",
+      "size": 47678,
+      "normalized_sha256": "e432916d9446bf8614680ceb42417fa17a9a43f5eb75c53f028560ff73d0586e"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -59,9 +59,9 @@
     },
     "braindecoding/cli.py": {
       "role": "index",
-      "sha256": "b919d4498e922853a53d612d0633e4f154f6b347e573c2dc8aa7fa9b113ed248",
-      "size": 61745,
-      "normalized_sha256": "b919d4498e922853a53d612d0633e4f154f6b347e573c2dc8aa7fa9b113ed248"
+      "sha256": "216981afe33e002f6fdf46628ee5c028c42e3c67ae9a8a16cc607d057855f0f1",
+      "size": 62067,
+      "normalized_sha256": "216981afe33e002f6fdf46628ee5c028c42e3c67ae9a8a16cc607d057855f0f1"
     },
     "braindecoding/config.py": {
       "role": "index",
@@ -209,9 +209,9 @@
     },
     "braindecoding/evaluation/dascoli_comparison_evaluation.py": {
       "role": "index",
-      "sha256": "741c2c29801be112c922b3a09c3ad104fe16e22ccd0b974c29192de70a5b86d9",
-      "size": 50666,
-      "normalized_sha256": "741c2c29801be112c922b3a09c3ad104fe16e22ccd0b974c29192de70a5b86d9"
+      "sha256": "7769cfc269ea2f82571bf3c195ed218fdd5e7ef4fd181f29f11254cb003a790b",
+      "size": 52290,
+      "normalized_sha256": "7769cfc269ea2f82571bf3c195ed218fdd5e7ef4fd181f29f11254cb003a790b"
     },
     "braindecoding/evaluation/duration_shortcut_diagnostics.py": {
       "role": "index",
@@ -1216,9 +1216,9 @@
     },
     "scripts/colab/train_pallier.ipynb": {
       "role": "index",
-      "sha256": "7d0bb24f0f22df6ded8d3e2c7f82545523a5e1fd397c325b6c8901b0ab6af800",
-      "size": 36860,
-      "normalized_sha256": "7d0bb24f0f22df6ded8d3e2c7f82545523a5e1fd397c325b6c8901b0ab6af800"
+      "sha256": "e303256984b177382b4612fc43a7d04d091b870196b77f22052cf9c102d4b2da",
+      "size": 41129,
+      "normalized_sha256": "e303256984b177382b4612fc43a7d04d091b870196b77f22052cf9c102d4b2da"
     },
     "scripts/colab_setup.py": {
       "role": "index",
