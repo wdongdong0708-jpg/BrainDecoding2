@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-10-17T17:42:27Z",
-  "updated_at": "2026-11-28T15:08:36Z",
+  "updated_at": "2026-11-29T06:50:19Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -29,9 +29,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "c56c29169f3b4928eb1a5bd5b7f216f722f82ade4a9a42627f3c4ec372df1545",
-      "size": 45147,
-      "normalized_sha256": "c56c29169f3b4928eb1a5bd5b7f216f722f82ade4a9a42627f3c4ec372df1545"
+      "sha256": "89c29fd0163a8622029c60e994e20e5621d2006b3fa136f555dc32940050565a",
+      "size": 47487,
+      "normalized_sha256": "89c29fd0163a8622029c60e994e20e5621d2006b3fa136f555dc32940050565a"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -80,6 +80,12 @@
       "sha256": "054b2c8d48c8cf8e7aaace9e5a2d6ef236118386a1eb86f388a6b9ba2cd7681e",
       "size": 82594,
       "normalized_sha256": "054b2c8d48c8cf8e7aaace9e5a2d6ef236118386a1eb86f388a6b9ba2cd7681e"
+    },
+    "braindecoding/data/dascoli_sequence_split.py": {
+      "role": "index",
+      "sha256": "58d2d58be6c0482d9f701f7290c7db7a7bfeb22a89626a3a76abf3c70ab3ed2c",
+      "size": 15304,
+      "normalized_sha256": "58d2d58be6c0482d9f701f7290c7db7a7bfeb22a89626a3a76abf3c70ab3ed2c"
     },
     "braindecoding/data/dataset_builder.py": {
       "role": "index",
@@ -200,6 +206,12 @@
       "sha256": "180d4e71a8651832c54b9729da36c7955287eb395c68328024ef4625c93021e4",
       "size": 18780,
       "normalized_sha256": "180d4e71a8651832c54b9729da36c7955287eb395c68328024ef4625c93021e4"
+    },
+    "braindecoding/evaluation/dascoli_comparison_evaluation.py": {
+      "role": "index",
+      "sha256": "578f7118101292fcb22b204360f9e3d9b528e3491395c2cb501c270741cb4634",
+      "size": 30062,
+      "normalized_sha256": "578f7118101292fcb22b204360f9e3d9b528e3491395c2cb501c270741cb4634"
     },
     "braindecoding/evaluation/duration_shortcut_diagnostics.py": {
       "role": "index",
@@ -1204,9 +1216,9 @@
     },
     "scripts/colab/train_pallier.ipynb": {
       "role": "index",
-      "sha256": "2f5c9da4874e7689d4aab5d9e352823bba475922d111cfef3facd3520c4ea255",
-      "size": 13109,
-      "normalized_sha256": "2f5c9da4874e7689d4aab5d9e352823bba475922d111cfef3facd3520c4ea255"
+      "sha256": "8383241a6c4954e31daa67899d200f76d1f23e1f445c9b116e883bf642232eae",
+      "size": 20881,
+      "normalized_sha256": "1366deea283a60173d811e0a081d830ebce05bbd84a24df0396e5c36d5f7cfca"
     },
     "scripts/colab_setup.py": {
       "role": "index",
@@ -1220,11 +1232,23 @@
       "size": 876,
       "normalized_sha256": "ba5877b3c82c0d1aebbdb28f6b6fd2bbe9548cf17fbfc1e5de88704ab988554f"
     },
+    "scripts/derive_dascoli_split.py": {
+      "role": "index",
+      "sha256": "c93eb8f580ca54c40b10982100671d9c73e0d8c2ff32d205087a47d44b4a6142",
+      "size": 559,
+      "normalized_sha256": "c93eb8f580ca54c40b10982100671d9c73e0d8c2ff32d205087a47d44b4a6142"
+    },
     "scripts/diagnose_duration_shortcut.py": {
       "role": "index",
       "sha256": "ffe4d674346be1ea7f1011ac654a4a78a25d9e75228504e175948d74fcbbcd13",
       "size": 653,
       "normalized_sha256": "ffe4d674346be1ea7f1011ac654a4a78a25d9e75228504e175948d74fcbbcd13"
+    },
+    "scripts/evaluate_dascoli_comparison.py": {
+      "role": "index",
+      "sha256": "43ef37f880ecf6ea723745706b39d7e66dffc92316063d3556842ad7ee6b929e",
+      "size": 665,
+      "normalized_sha256": "43ef37f880ecf6ea723745706b39d7e66dffc92316063d3556842ad7ee6b929e"
     },
     "scripts/export_manuscript_studies.py": {
       "role": "index",

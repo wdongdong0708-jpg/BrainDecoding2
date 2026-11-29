@@ -1,0 +1,436 @@
+"""d'Ascoli (2025) 双协议句级哈希划分、YAML 配置与极简对比评估单元测试。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import random
+
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+
+from braindecoding.data.dascoli_sequence_split import (
+    DascoliDeterministicSplitter,
+    derive_dascoli_event_table_file,
+    derive_dascoli_sequence_split_table,
+)
+from braindecoding.data.event_table import validate_event_table
+from braindecoding.data.text_embeddings import text_embedding_signature
+from braindecoding.data.word_window_dataset import WordWindowDataset
+from braindecoding.evaluation.dascoli_comparison_evaluation import (
+    format_dascoli_comparison_table,
+    run_dascoli_comparison_evaluation,
+)
+from braindecoding.models import build_brain_embedding_model
+from braindecoding.training.workflow_runner import build_workflow_config
+
+
+def _reference_dascoli_split(uid: str, seed: float = 0.0) -> str:
+    hashed = int(hashlib.sha256(uid.encode()).hexdigest(), 16)
+    score = random.Random(hashed + seed).random()
+    if score < 0.8:
+        return "train"
+    if score < 0.9:
+        return "val"
+    return "test"
+
+
+def _make_synthetic_pallier_cache(
+    root: Path,
+    *,
+    num_subjects: int = 2,
+    num_runs: int = 3,
+    sentences_per_run: int = 12,
+    words_per_sentence: int = 4,
+    channels: int = 8,
+    embedding_dim: int = 16,
+) -> tuple[Path, Path, Path]:
+    """构造最小化可运行的 pallier2025_full 派生缓存（50Hz 信号 + 事件表 + 词向量）。"""
+    ds_root = root / "pallier2025_full"
+    events_dir = ds_root / "events"
+    meg_dir = ds_root / "signals" / "meg_50hz"
+    text_dir = ds_root / "text" / "t5_large_layer_0_5"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    meg_dir.mkdir(parents=True, exist_ok=True)
+    text_dir.mkdir(parents=True, exist_ok=True)
+
+    rng = np.random.default_rng(123)
+    vocab = [f"mot_{i:02d}" for i in range(24)]
+    # 第 24 个词仅在某个句中出现，验证词表严格从 train 构造
+    extra_words = [f"rare_{i:02d}" for i in range(6)]
+    all_words = vocab + extra_words
+    emb = rng.standard_normal((len(all_words), embedding_dim)).astype(np.float32)
+    emb /= np.linalg.norm(emb, axis=1, keepdims=True)
+    np.savez(
+        text_dir / "embeddings.npz",
+        words=np.asarray(all_words, dtype=str),
+        embeddings=emb,
+    )
+    text_cfg = {
+        "model_name": "t5-large",
+        "layer_fraction": 0.5,
+        "token_aggregation": "mean",
+        "embedding_dimension": embedding_dim,
+        "word_normalization": "canonical_standard_word",
+    }
+    (text_dir / "embeddings.json").write_text(
+        json.dumps({"signature": text_embedding_signature(text_cfg)}),
+        encoding="utf-8",
+    )
+
+    # 每个 run 时长 140s（7000 采样点 @50Hz），足以支持 3.0s 窗 + 55s Pre-Roll + 10s min_gap
+    total_samples = 7000
+    rows: list[dict] = []
+    event_counter = 0
+    for s_idx in range(1, num_subjects + 1):
+        subj = f"sub-{s_idx:02d}"
+        subj_dir = meg_dir / subj
+        subj_dir.mkdir(parents=True, exist_ok=True)
+        for r_idx in range(1, num_runs + 1):
+            run = f"run-{r_idx:02d}"
+            sig_rel = f"{subj}/{run}.npy"
+            sig_path = meg_dir / sig_rel
+            sig_arr = rng.standard_normal((channels, total_samples)).astype(np.float32)
+            np.save(sig_path, sig_arr)
+            sidecar = {
+                "channel_names": [f"MEG{c:04d}" for c in range(channels)],
+                "source_first_samp": 0,
+                "source_sampling_rate_hz": 1000.0,
+                "output_sampling_rate_hz": 50.0,
+                "output_sample_count": total_samples,
+            }
+            (subj_dir / f"{run}.json").write_text(
+                json.dumps(sidecar), encoding="utf-8"
+            )
+            rec_id = f"pallier2025|{subj}|{run}"
+            mat_id = f"pallier2025|{run}"
+            orig_split = "train" if r_idx == 1 else ("val" if r_idx == 2 else "test")
+            rec_order = 0
+            for sent_i in range(sentences_per_run):
+                # 每句间隔 10.5 秒保证同词异地拼接满足 min_gap >= 10s
+                sent_base_t = 2.0 + sent_i * 10.5
+                # 故意让 run-01 sent-0000 与 run-02 sent-0000 文本完全相同，测试跨 run 文本去重合并
+                if sent_i == 0 and r_idx in (1, 2):
+                    sent_words = ["mot_00", "mot_01", "mot_02", "mot_03"]
+                else:
+                    sent_words = [
+                        vocab[(r_idx * 7 + sent_i * 3 + w_i) % len(vocab)]
+                        for w_i in range(words_per_sentence)
+                    ]
+                ctx_uid = f"{mat_id}|sent-{sent_i:04d}"
+                for w_i, word in enumerate(sent_words):
+                    onset = sent_base_t + w_i * 0.45
+                    rows.append(
+                        {
+                            "事件编号": f"ev-{event_counter:06d}",
+                            "受试者": subj,
+                            "记录编号": rec_id,
+                            "材料编号": mat_id,
+                            "划分单元": mat_id,
+                            "记录内序号": rec_order,
+                            "词": word,
+                            "标准词": word,
+                            "开始时间": onset,
+                            "结束时间": onset + 0.35,
+                            "上下文编号": ctx_uid,
+                            "数据划分": orig_split,
+                            "是否可训练": True,
+                            "排除原因": "",
+                            "会话": "ses-01",
+                            "任务": "listen",
+                            "运行编号": run,
+                            "语料": "littleprince_listen",
+                            "原事件行号": rec_order,
+                            "词性": "NOUN",
+                            "是否内容词": True,
+                            "信号相对路径": sig_rel,
+                        }
+                    )
+                    event_counter += 1
+                    rec_order += 1
+
+    events_csv = events_dir / "events.csv"
+    df = pd.DataFrame(rows)
+    validate_event_table(df)
+    df.to_csv(events_csv, index=False, encoding="utf-8")
+    return events_csv, meg_dir, text_dir / "embeddings.npz"
+
+
+def test_dascoli_deterministic_splitter_matches_paper_reference():
+    splitter = DascoliDeterministicSplitter({"train": 0.8, "val": 0.1, "test": 0.1}, seed=0.0)
+    for uid in [
+        "0",
+        "42",
+        "pallier2025|run-01|sent-0000",
+        "pallier2025|run-09|sent-0185",
+        "sequence_123",
+    ]:
+        assert splitter(uid) == _reference_dascoli_split(uid, seed=0.0)
+
+
+def test_derive_dascoli_sequence_split_zero_leakage_and_idempotent(tmp_path: Path):
+    events_csv, _, _ = _make_synthetic_pallier_cache(tmp_path, num_subjects=2, num_runs=3)
+    raw_df = pd.read_csv(events_csv, keep_default_na=False)
+    derived_df, summary = derive_dascoli_sequence_split_table(raw_df)
+
+    # 1. 事件表契约完整且行数不变
+    validate_event_table(derived_df)
+    assert len(derived_df) == len(raw_df)
+    assert summary["cross_split_sentence_text_overlap"] == {
+        "train_val": 0,
+        "train_test": 0,
+        "val_test": 0,
+    }
+
+    # 2. 跨受试者同一上下文编号强制落入同一划分
+    assert derived_df.groupby("上下文编号")["数据划分"].nunique().max() == 1
+
+    # 3. run-01 sent-0000 与 run-02 sent-0000 文本完全相同，必须被连通分量合并至同一划分
+    r1_s0 = derived_df[derived_df["上下文编号"] == "pallier2025|run-01|sent-0000"]["数据划分"].iloc[0]
+    r2_s0 = derived_df[derived_df["上下文编号"] == "pallier2025|run-02|sent-0000"]["数据划分"].iloc[0]
+    assert r1_s0 == r2_s0
+
+    # 4. 落盘派生与幂等复用
+    out_csv = events_csv.parent / "events_dascoli_80_10_10.csv"
+    rep1 = derive_dascoli_event_table_file(
+        dataset="pallier2025_full",
+        source_event_table=events_csv,
+        output_event_table=out_csv,
+    )
+    assert rep1["status"] == "created"
+    assert out_csv.is_file()
+    rep2 = derive_dascoli_event_table_file(
+        dataset="pallier2025_full",
+        source_event_table=events_csv,
+        output_event_table=out_csv,
+    )
+    assert rep2["status"] == "reused"
+
+
+def test_dual_protocol_yaml_configs_resolve_expected_contracts():
+    # 协议 A: PlanB V1 (1.0s, SimpleB2T events.csv)
+    cfg_a, _ = build_workflow_config(
+        "pallier2025_full",
+        config_path="configs/training/siamese_debiased/pallier2025_full_salience_additive_context.yaml",
+        seed=0,
+    )
+    assert cfg_a["workflow"]["stage"] == "context"
+    assert cfg_a["dataset"]["window_seconds"] == pytest.approx(1.0)
+    assert cfg_a["dataset"]["baseline_seconds"] == pytest.approx(0.5)
+    assert cfg_a["dataset"]["clamp"] == pytest.approx(5.0)
+    assert cfg_a["model"]["transformer"]["architecture"] == "salience_gated_additive"
+    assert cfg_a["model"]["transformer"]["heads"] == 16
+    assert cfg_a["model"]["transformer"]["head_dimension"] == 32
+    assert cfg_a["model"]["transformer"]["residual_max_norm"] == pytest.approx(0.65)
+    assert cfg_a["training"]["freeze_brain_encoder_epochs"] == 30
+    assert cfg_a["training"]["early_stop_min_epoch"] == 3
+    assert cfg_a["siamese_debiased"]["eta_train"] == pytest.approx(0.50)
+    assert cfg_a["siamese_debiased"]["lambda_null"] == pytest.approx(60.0)
+    assert cfg_a["siamese_debiased"]["null_space_excess_tolerance"] == pytest.approx(0.0)
+    assert cfg_a["cache"]["event_table"].replace("\\", "/").endswith("/events/events.csv")
+
+    # 协议 B / B1: d'Ascoli 原版 3.0s 单窗 BrainModule
+    cfg_b1, _ = build_workflow_config(
+        "pallier2025_full",
+        config_path="configs/training/pallier2025_full_dascoli_word_encoder.yaml",
+        seed=0,
+    )
+    assert cfg_b1["workflow"]["stage"] == "word"
+    assert cfg_b1["model"]["use_transformer"] is False
+    assert cfg_b1["dataset"]["window_seconds"] == pytest.approx(3.0)
+    assert cfg_b1["dataset"]["baseline_seconds"] == pytest.approx(0.5)
+    assert cfg_b1["dataset"]["clamp"] == pytest.approx(5.0)
+    assert cfg_b1["training"]["epochs"] == 50
+    assert cfg_b1["training"]["batch_size"] == 128
+    assert cfg_b1["training"]["learning_rate"] == pytest.approx(1.0e-4)
+    assert cfg_b1["training"]["weight_decay"] == pytest.approx(0.0)
+    assert cfg_b1["training"]["patience"] == 10
+    assert cfg_b1["training"]["early_stop_metric"] == "full_vocab"
+    assert cfg_b1["cache"]["event_table"].replace("\\", "/").endswith(
+        "/events/events_dascoli_80_10_10.csv"
+    )
+
+    # 协议 B / B2: d'Ascoli 原版 3.0s 端到端不冻结 16L Transformer
+    cfg_b2, _ = build_workflow_config(
+        "pallier2025_full",
+        config_path="configs/training/pallier2025_full_dascoli_context_transformer.yaml",
+        seed=0,
+        from_scratch=True,
+    )
+    assert cfg_b2["workflow"]["stage"] == "context"
+    assert cfg_b2["model"]["use_transformer"] is True
+    assert cfg_b2["model"]["transformer"]["depth"] == 16
+    assert cfg_b2["model"]["transformer"]["heads"] == 16
+    assert cfg_b2["dataset"]["window_seconds"] == pytest.approx(3.0)
+    assert cfg_b2["training"]["from_scratch"] is True
+    assert cfg_b2["training"]["freeze_brain_encoder_epochs"] == 0
+    assert cfg_b2["training"]["epochs"] == 50
+    assert cfg_b2["training"]["batch_size"] == 128
+    assert cfg_b2["training"]["learning_rate"] == pytest.approx(1.0e-4)
+    assert cfg_b2["training"]["patience"] == 10
+    assert cfg_b2["cache"]["event_table"].replace("\\", "/").endswith(
+        "/events/events_dascoli_80_10_10.csv"
+    )
+
+    # 协议 B / B4: 冻结 B1 + PlanB V1 (3.0s, 80/10/10)
+    cfg_b4, _ = build_workflow_config(
+        "pallier2025_full",
+        config_path="configs/training/siamese_debiased/pallier2025_full_dascoli_salience_additive_context.yaml",
+        seed=0,
+    )
+    assert cfg_b4["workflow"]["stage"] == "context"
+    assert cfg_b4["dataset"]["window_seconds"] == pytest.approx(3.0)
+    assert cfg_b4["model"]["transformer"]["architecture"] == "salience_gated_additive"
+    assert cfg_b4["training"]["freeze_brain_encoder_epochs"] == 30
+    assert cfg_b4["siamese_debiased"]["lambda_null"] == pytest.approx(60.0)
+    assert cfg_b4["cache"]["event_table"].replace("\\", "/").endswith(
+        "/events/events_dascoli_80_10_10.csv"
+    )
+
+
+def test_dascoli_comparison_evaluator_end_to_end(tmp_path: Path, monkeypatch):
+    events_csv, meg_dir, emb_path = _make_synthetic_pallier_cache(
+        tmp_path,
+        num_subjects=2,
+        num_runs=3,
+        sentences_per_run=12,
+        words_per_sentence=4,
+        channels=8,
+        embedding_dim=1024,
+    )
+    dascoli_csv = events_csv.parent / "events_dascoli_80_10_10.csv"
+    derive_dascoli_event_table_file(
+        dataset="pallier2025_full",
+        source_event_table=events_csv,
+        output_event_table=dascoli_csv,
+    )
+    monkeypatch.setenv("BRAINDECODING_CACHE_DIR", str(tmp_path))
+
+    # 构造两个最小检查点：B1 (DilatedConvEncoder 单窗) 与 B4 (SalienceGatedAdditive 整句)
+    test_df = pd.read_csv(dascoli_csv, keep_default_na=False)
+    test_df["是否可训练"] = test_df["是否可训练"].astype(bool)
+    ds_cfg = {
+        "window_seconds": 3.0,
+        "window_start_offset_seconds": 0.0,
+        "baseline_seconds": 0.5,
+        "clamp": 5.0,
+        "expected_meg_channel_count": 8,
+        "event_table_path": str(dascoli_csv),
+    }
+    text_cfg = {
+        "model_name": "t5-large",
+        "layer_fraction": 0.5,
+        "token_aggregation": "mean",
+        "embedding_dimension": 1024,
+        "word_normalization": "canonical_standard_word",
+    }
+    probe_ds = WordWindowDataset(
+        test_df[test_df["数据划分"] == "test"].reset_index(drop=True),
+        ds_cfg,
+        meg_dir,
+        emb_path,
+        text_cfg,
+    )
+
+    conv_cfg = {
+        "merger_channels": 8,
+        "merger_position_dimension": 8,
+        "merger_per_subject": True,
+        "merger_dropout": 0.0,
+        "initial_linear": 16,
+        "hidden": 16,
+        "depth": 2,
+        "kernel_size": 3,
+        "dilation_growth": 2,
+        "dilation_period": 2,
+        "dropout_input": 0.0,
+        "convolution_dropout": 0.0,
+        "batch_norm": True,
+        "gelu": True,
+        "skip": True,
+        "glu_every": 2,
+        "glu_context": 1,
+        "temporal_attention_hidden": 16,
+    }
+    model_cfg_b1 = {
+        "embedding_dimension": 1024,
+        "use_transformer": False,
+        "context_mode": "grouped",
+        "conv": conv_cfg,
+    }
+    model_cfg_b4 = {
+        "embedding_dimension": 1024,
+        "use_transformer": True,
+        "context_mode": "grouped",
+        "conv": conv_cfg,
+        "transformer": {
+            "architecture": "salience_gated_additive",
+            "heads": 4,
+            "head_dimension": 8,
+            "max_relative_distance": 8,
+            "residual_max_norm": 0.65,
+            "attention_dropout": 0.0,
+        },
+    }
+
+    ckpt_b1 = tmp_path / "b1.ckpt"
+    ckpt_b4 = tmp_path / "b4.ckpt"
+    for ckpt_path, m_cfg in ((ckpt_b1, model_cfg_b1), (ckpt_b4, model_cfg_b4)):
+        model = build_brain_embedding_model(
+            probe_ds.channel_count, probe_ds.channel_positions, 2, m_cfg
+        )
+        torch.save(
+            {
+                "epoch": 5,
+                "model_config": m_cfg,
+                "model_state": model.state_dict(),
+                "subject_ids": ["sub-01", "sub-02"],
+                "window_seconds": 3.0,
+                "window_start_offset_seconds": 0.0,
+                "baseline_seconds": 0.5,
+                "clamp": 5.0,
+                "config": {
+                    "dataset": ds_cfg,
+                    "model": m_cfg,
+                    "text_embedding": text_cfg,
+                },
+            },
+            ckpt_path,
+        )
+
+    report = run_dascoli_comparison_evaluation(
+        dataset="pallier2025_full",
+        event_table=dascoli_csv,
+        protocol_name="unit_test_dascoli_3s",
+        model_specs=[("B1_BrainModule", ckpt_b1), ("B4_OursV1_Ch2", ckpt_b4)],
+        split="test",
+        seed=0,
+        vocab_sizes=(250, 50),
+        shift_seconds=(-10.0, -20.0),
+        preroll_seconds=35.0,
+        min_gap_seconds=10.0,
+        eval_batch_size=32,
+        precision="fp32",
+        require_cache=False,
+    )
+
+    assert report["window_seconds"] == pytest.approx(3.0)
+    assert len(report["summary_table"]) == 2
+    assert set(report["vocabularies"].keys()) == {"V250", "V50"}
+    for row in report["summary_table"]:
+        for prefix in ("v250", "v50"):
+            assert 0.0 <= row[f"{prefix}_clean_top10"] <= 1.0
+            assert 0.0 <= row[f"{prefix}_shifted_top10"] <= 1.0
+            assert row[f"{prefix}_net_top10"] == pytest.approx(
+                row[f"{prefix}_clean_top10"] - row[f"{prefix}_shifted_top10"]
+            )
+            assert 0.0 <= row[f"{prefix}_spsw_top10"] <= 1.0
+
+    # 首个模型自身相对差值为 0
+    assert report["summary_table"][0]["v250_clean_top10_delta_vs_first"] == pytest.approx(0.0)
+    rendered = format_dascoli_comparison_table(report)
+    assert "V250_Cln10" in rendered and "V50_SpSW10" in rendered
+    assert "B1_BrainModule" in rendered and "B4_OursV1_Ch2" in rendered
