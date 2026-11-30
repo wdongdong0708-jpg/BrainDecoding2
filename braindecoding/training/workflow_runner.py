@@ -63,8 +63,10 @@ from braindecoding.evaluation.retrieval_metrics import (
     retrieval_ranks,
     strict_bank_metrics,
 )
+from braindecoding.evaluation.vocabulary_coverage import build_frequency_vocabulary
 from braindecoding.evaluation.word_retrieval_evaluation import (
     _build_enriched_full_vocabulary_metrics,
+    _build_enriched_vocab250_metrics,
     _compute_encoded_evaluation_metrics,
     _compute_full_vocabulary_horizon_details,
     _evaluate_single_stage,
@@ -1442,6 +1444,34 @@ def validate_subset_population(cfg: dict, train_ds, val_ds) -> tuple:
     return vocabulary, vocab50, expected_counts, observed
 
 
+def _resolve_early_stop_target(
+    raw_early_stop_metric: str | None,
+    *,
+    siamese_enabled: bool = False,
+) -> tuple[str, str]:
+    """将配置中的 ``early_stop_metric`` 规范化为 ``(target_key, display_label)``。"""
+    default_key = "full_vocab" if siamese_enabled else "legacy50"
+    token = str(raw_early_stop_metric or default_key).strip().lower()
+    if token in {
+        "vocab250",
+        "vocab250_macro",
+        "v250",
+        "v250_macro",
+        "top250",
+        "top250_macro",
+    }:
+        return "vocab250", "vocab250[word_macro]"
+    if token in {
+        "full_vocab",
+        "full_vocabulary",
+        "full",
+        "full_vocab_subject_macro",
+        "subject_macro",
+    }:
+        return "full_vocab", "full_vocab[subject_macro]"
+    return "legacy50", "legacy50"
+
+
 def _evaluate_subset_validation(
     model,
     val_loader,
@@ -1455,6 +1485,7 @@ def _evaluate_subset_validation(
     show_progress: bool = False,
     progress_desc: str | None = None,
     preextracted_cache: dict | None = None,
+    vocab250: Sequence[str] | None = None,
 ) -> dict:
     """在所选受试者子集验证集上计算检索指标（支持 bf16-mixed / fp16 / fp32）。"""
     dataset = cfg["experiment"]["dataset"]
@@ -1560,12 +1591,21 @@ def _evaluate_subset_validation(
         }
     )
     strict = strict_bank_metrics(strict_encoded, val_ds, vocab50)
+    resolved_vocab250 = (
+        list(vocab250)
+        if vocab250 is not None
+        else list(vocabulary[: min(250, len(vocabulary))])
+    )
+    vocab250_metrics = _build_enriched_vocab250_metrics(
+        strict_encoded, val_ds, resolved_vocab250
+    )
     full_vocab = _build_enriched_full_vocabulary_metrics(
         strict_encoded, val_ds, vocabulary
     )
     result = {
         "legacy": legacy_metrics,
         "strict_vocab50": strict,
+        "vocab250": vocab250_metrics,
         "full_vocabulary": full_vocab,
     }
     if revision and "2" in strict and "0" in strict:
@@ -2111,6 +2151,20 @@ def run_training_workflow(
     vocabulary, vocab50, expected_counts, population = validate_subset_population(
         cfg, train_ds, val_ds
     )
+    train_embedded_words = [
+        str(w)
+        for w in train_ds.table["normalized_word"].astype(str).tolist()
+        if str(w) in train_ds.embedding_map
+    ]
+    vocab250 = (
+        build_frequency_vocabulary(
+            train_embedded_words,
+            size=min(250, len(set(train_embedded_words))),
+        )
+        if train_embedded_words
+        else []
+    )
+    population["vocab250_candidate_count"] = int(len(vocab250))
 
     model = build_brain_embedding_model(
         train_ds.channel_count,
@@ -2245,7 +2299,11 @@ def run_training_workflow(
 
     start_epoch = 0
     history: list[dict] = []
-    best = {"legacy50": -float("inf"), "full_vocab": -float("inf")}
+    best = {
+        "legacy50": -float("inf"),
+        "vocab250": -float("inf"),
+        "full_vocab": -float("inf"),
+    }
     best_rows: dict[str, dict] = {}
     stale_epochs = 0
     total_updates = 0
@@ -2275,6 +2333,8 @@ def run_training_workflow(
         start_epoch = int(ckpt.get("completed_epochs", ckpt.get("epoch", 0)))
         history = list(ckpt.get("history", ()))
         best = dict(ckpt.get("best_scores", best))
+        for k_sel in ("legacy50", "vocab250", "full_vocab"):
+            best.setdefault(k_sel, -float("inf"))
         best_rows = dict(ckpt.get("best_rows", best_rows))
         stale_epochs = int(ckpt.get("stale_epochs", 0))
         total_updates = int(ckpt.get("optimizer_updates", 0))
@@ -2290,8 +2350,8 @@ def run_training_workflow(
     gpu_name = torch.cuda.get_device_name(device)
     gpu_total_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0**3)
 
-    sep = "=" * 96
-    thin_sep = "-" * 96
+    sep = "=" * 114
+    thin_sep = "-" * 114
     stage_label = STAGE_DISPLAY_NAMES.get(stage, stage)
     win_sec = float(getattr(train_ds, "window_seconds", cfg["dataset"].get("window_seconds", 1.0)))
     win_samp = int(getattr(train_ds, "window_samples", round(win_sec * 50.0)))
@@ -2341,26 +2401,9 @@ def run_training_workflow(
     sampler_label = type(train_sampler).__name__
     siamese_spec = dict(cfg["workflow"].get("siamese_debiased") or {})
     siamese_enabled = bool(siamese_spec.get("enabled", False))
-    raw_early_stop_metric = str(
-        tc.get(
-            "early_stop_metric",
-            "full_vocab" if siamese_enabled else "legacy50",
-        )
-    ).strip().lower()
-    early_stop_target = (
-        "full_vocab"
-        if raw_early_stop_metric
-        in {
-            "full_vocab",
-            "full_vocabulary",
-            "full",
-            "full_vocab_word_macro",
-            "word_macro",
-        }
-        else "legacy50"
-    )
-    early_stop_display = (
-        "full_vocab[word_macro]" if early_stop_target == "full_vocab" else "legacy50"
+    early_stop_target, early_stop_display = _resolve_early_stop_target(
+        tc.get("early_stop_metric"),
+        siamese_enabled=siamese_enabled,
     )
     loss_name_desc = str((cfg.get("loss") or {}).get("name", "siglip") or "siglip")
     sched_desc = "step_cosine" if is_step_scheduler else "epoch_cosine"
@@ -2637,8 +2680,8 @@ def run_training_workflow(
 
     print(
         f"{sep}\n"
-        f" {'Epoch':^7} | {'Train Loss':^10} | {'Val Top10(50)':^13} | {'Val Top10(Full)':^15} | {'LR':^9} | {'VRAM (Alloc/Res)':^18} | {'Time':^7} | Status\n"
-        f"{'-' * 9}+{'-' * 12}+{'-' * 15}+{'-' * 17}+{'-' * 11}+{'-' * 20}+{'-' * 9}+{'-' * 18}",
+        f" {'Epoch':^7} | {'Train Loss':^10} | {'Val Top10(50)':^13} | {'Val Top10(250)':^14} | {'Val Top10(Full)':^15} | {'LR':^9} | {'VRAM (Alloc/Res)':^18} | {'Time':^7} | Status\n"
+        f"{'-' * 9}+{'-' * 12}+{'-' * 15}+{'-' * 16}+{'-' * 17}+{'-' * 11}+{'-' * 20}+{'-' * 9}+{'-' * 18}",
         flush=True,
     )
 
@@ -2741,6 +2784,7 @@ def run_training_workflow(
                     if (preextracted_cache is not None and frozen)
                     else None
                 ),
+                vocab250=vocab250,
             )
 
             peak_alloc_mb = float(
@@ -2756,6 +2800,9 @@ def run_training_workflow(
                     selection_metric,
                     val_metrics["legacy"].get("macro_recall_at_10", 0.0),
                 )
+            )
+            vocab250_score = float(
+                (val_metrics.get("vocab250") or {}).get("selection_score", 0.0)
             )
             full_vocab_score = float(val_metrics["full_vocabulary"]["selection_score"])
 
@@ -2774,16 +2821,25 @@ def run_training_workflow(
                 "peak_memory_allocated_mb": round(peak_alloc_mb, 2),
                 "peak_memory_reserved_mb": round(peak_reserved_mb, 2),
                 "selection_score_legacy50": legacy_score,
+                "selection_score_vocab250": vocab250_score,
                 "selection_score_full_vocab": full_vocab_score,
                 "training_diagnostics": diagnostics,
                 "validation": val_metrics,
             }
             history.append(row)
 
-            scores = {"legacy50": legacy_score, "full_vocab": full_vocab_score}
+            scores = {
+                "legacy50": legacy_score,
+                "vocab250": vocab250_score,
+                "full_vocab": full_vocab_score,
+            }
             in_early_stop_warmup = (epoch + 1) < early_stop_min_epoch
             if (epoch + 1) == early_stop_min_epoch and early_stop_min_epoch > 1:
-                best = {"legacy50": -float("inf"), "full_vocab": -float("inf")}
+                best = {
+                    "legacy50": -float("inf"),
+                    "vocab250": -float("inf"),
+                    "full_vocab": -float("inf"),
+                }
             if in_early_stop_warmup:
                 stale_epochs = 0
             else:
@@ -2797,6 +2853,8 @@ def run_training_workflow(
                         stale_epochs = 0
                     if selection == "legacy50":
                         improved_tags.append("50")
+                    elif selection == "vocab250":
+                        improved_tags.append("250")
                     else:
                         improved_tags.append("full")
                     best_payload = {
@@ -2838,6 +2896,8 @@ def run_training_workflow(
                         save_checkpoint(out / "best.pt", best_payload)
                     if selection == "legacy50":
                         save_checkpoint(out / "best_legacy50.pt", best_payload)
+                    elif selection == "vocab250":
+                        save_checkpoint(out / "best_vocab250.pt", best_payload)
                     else:
                         save_checkpoint(out / "best_full_vocab.pt", best_payload)
                     del best_payload
@@ -2936,7 +2996,7 @@ def run_training_workflow(
         epoch_col = f"{epoch + 1:02d}/{max_epochs:02d}"
         vram_col = f"{peak_alloc_mb:6.0f} / {peak_reserved_mb:5.0f} MB"
         print(
-            f" {epoch_col:^7} | {train_loss:10.4f} | {legacy_score * 100.0:11.2f}%  | {full_vocab_score * 100.0:13.2f}%  |"
+            f" {epoch_col:^7} | {train_loss:10.4f} | {legacy_score * 100.0:11.2f}%  | {vocab250_score * 100.0:12.2f}%  | {full_vocab_score * 100.0:13.2f}%  |"
             f" {epoch_lr:9.2e} | {vram_col:^18} | {epoch_seconds:6.1f}s | {status_str}",
             flush=True,
         )
@@ -2955,6 +3015,12 @@ def run_training_workflow(
             + (
                 [out / "best.ckpt", out / "best.pt"]
                 if early_stop_target == "legacy50"
+                else []
+            ),
+            "vocab250": [out / "best_vocab250.pt"]
+            + (
+                [out / "best.ckpt", out / "best.pt"]
+                if early_stop_target == "vocab250"
                 else []
             ),
             "full_vocab": [out / "best_full_vocab.pt"]
@@ -3038,17 +3104,22 @@ def run_training_workflow(
         else "maximum_epochs"
     )
     best50_epoch = best_rows.get("legacy50", {}).get("epoch", "-")
+    best250_epoch = best_rows.get("vocab250", {}).get("epoch", "-")
     best_full_epoch = best_rows.get("full_vocab", {}).get("epoch", "-")
     best50_path = out / (
         "best.ckpt" if early_stop_target == "legacy50" else "best_legacy50.pt"
+    )
+    best250_path = out / (
+        "best.ckpt" if early_stop_target == "vocab250" else "best_vocab250.pt"
     )
     best_full_path = out / (
         "best.ckpt" if early_stop_target == "full_vocab" else "best_full_vocab.pt"
     )
     print(
         f"{thin_sep}\n"
-        f" Completed ({stop_reason}, epochs={len(history)}/{max_epochs}, early_stop={early_stop_target})\n"
+        f" Completed ({stop_reason}, epochs={len(history)}/{max_epochs}, early_stop={early_stop_display})\n"
         f" Best Val Top10 (50-word)   : {best['legacy50'] * 100.0:6.2f}% (epoch {best50_epoch}) -> {best50_path}\n"
+        f" Best Val Top10 (250-word)  : {best['vocab250'] * 100.0:6.2f}% (epoch {best250_epoch}) -> {best250_path}\n"
         f" Best Val Top10 (Full-Vocab): {best['full_vocab'] * 100.0:6.2f}% (epoch {best_full_epoch}) -> {best_full_path}\n"
         f" Peak GPU Memory            : {peak_alloc_mb:.1f} MB allocated / {peak_reserved_mb:.1f} MB reserved\n"
         f"{sep}\n",
@@ -3081,6 +3152,7 @@ def run_training_workflow(
             "last": str(out / "last.ckpt"),
             "best": str(out / "best.ckpt"),
             "best_pt": str(out / "best.pt"),
+            "best_vocab250": str(out / "best_vocab250.pt"),
         },
         "output_dir": str(out),
         "test_evaluated": False,

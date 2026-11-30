@@ -27,7 +27,7 @@ cache:
   text_embeddings: data/cache/derived/pallier2025_full/text/t5_large_layer_0_5/embeddings.npz
 
 training:
-  early_stop_metric: full_vocab
+  early_stop_metric: vocab250
 
 evaluation:
   default_split: val

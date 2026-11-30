@@ -222,9 +222,9 @@ def _build_enriched_full_vocabulary_metrics(
 ) -> dict:
     """构建同时兼容历史 k0/k1/k2 与数值键 0/1/2 且包含 all_targets/common_targets 的全词表指标字典（单遍计算无重复排名）。
 
-    ``selection_score`` 统一取全词表 **Word-Balanced Macro Top-10**（对齐 d'Ascoli et al. 2025 的
-    ``val_retrieval_acc10_size=all_macro``），避免高频词主导的 Micro 指标导致早停偏早；
-    同时保留 ``subject_macro_selection_score`` 与各视界 ``subject_macro_top10`` 供观测兼容。
+    ``selection_score`` 取全词表 **分被试等权微平均 Top-10**（``subject_equal_macro_recall_at_10``），
+    低方差且对 Stage-1 过拟合坍塌高度敏感；同时保留 ``word_macro_selection_score`` 与各视界
+    ``word_macro_top10`` 供事后审计。
     """
     horizon_details = _compute_full_vocabulary_horizon_details(
         strict_encoded, eval_ds, vocabulary
@@ -250,10 +250,10 @@ def _build_enriched_full_vocabulary_metrics(
         float(np.mean(subject_macro_vals)) if subject_macro_vals else 0.0
     )
     base_full: dict[str, object] = {
-        "selection_metric": "full_vocab_word_macro_top10",
-        "selection_score": word_macro_score,
-        "word_macro_selection_score": word_macro_score,
+        "selection_metric": "full_vocab_subject_macro_top10",
+        "selection_score": subject_macro_score,
         "subject_macro_selection_score": subject_macro_score,
+        "word_macro_selection_score": word_macro_score,
         "horizons": {},
         "candidate_count": int(len(vocabulary)),
         "all_reference_words_retained": True,
@@ -275,6 +275,162 @@ def _build_enriched_full_vocabulary_metrics(
 
 
 build_enriched_full_vocabulary_metrics = _build_enriched_full_vocabulary_metrics
+
+
+def _build_enriched_vocab250_metrics(
+    strict_encoded: dict,
+    eval_ds,
+    vocab250: Sequence[str],
+) -> dict:
+    """在训练集频次冻结的固定 ``V<=250`` 候选库上计算 **Word-Balanced Macro Top-10** 早停指标。
+
+    与主评估脚本 ``dascoli_comparison_evaluation.py`` 的 ``V=250`` 严格同口径：
+    - 候选词库固定保留全部 ``vocab250`` 词向量（仅由 ``train`` 划分按频次降序构造，零验证/测试泄漏）；
+    - 查询事件限定为真值词落在 ``vocab250`` 内的有效事件（剔除全词表长尾单句生僻词的高方差噪声）；
+    - ``selection_score`` 为各延迟视界上的 **Word-Balanced Macro Top-10** 均值。
+    """
+    vocab_list = [
+        str(w)
+        for w in dict.fromkeys(str(tok) for tok in vocab250)
+        if str(w) in eval_ds.embedding_map
+    ]
+    cand_count = len(vocab_list)
+    words = np.asarray([str(w) for w in strict_encoded["words"]], dtype=object)
+    covered = (
+        np.isin(words, vocab_list)
+        if cand_count > 0
+        else np.zeros(len(words), dtype=bool)
+    )
+    bank = (
+        np.stack(
+            [
+                np.asarray(eval_ds.embedding_map[w], dtype=np.float32)
+                for w in vocab_list
+            ]
+        )
+        if cand_count > 0
+        else np.zeros((0, 1), dtype=np.float32)
+    )
+    subject_map = dict(
+        zip(
+            eval_ds.table["event_id"].astype(str),
+            eval_ds.table["subject_id"].astype(str),
+        )
+    )
+    fallback_subjects = eval_ds.table["subject_id"].astype(str).to_numpy()
+    subjects = np.asarray(
+        [
+            subject_map.get(
+                str(eid),
+                str(fallback_subjects[idx])
+                if idx < len(fallback_subjects)
+                else "unknown",
+            )
+            for idx, eid in enumerate(strict_encoded["event_ids"])
+        ],
+        dtype=object,
+    )
+    rev_preds = strict_encoded["revision_predictions"]
+    rev_masks = strict_encoded["revision_availability_masks"]
+    common_mask = np.logical_and.reduce(
+        [m.detach().cpu().numpy().astype(bool) for m in rev_masks.values()]
+    )
+
+    horizons_detail: dict[str, dict] = {}
+    word_macro_vals: list[float] = []
+    subject_macro_vals: list[float] = []
+    micro_vals: list[float] = []
+
+    for delay in sorted(rev_preds):
+        pred_tensor = rev_preds[delay]
+        avail_mask = rev_masks[delay].detach().cpu().numpy().astype(bool)
+        all_mask = avail_mask if avail_mask.any() else np.ones(len(words), dtype=bool)
+        com_mask = common_mask if common_mask.any() else all_mask
+        sel_mask = com_mask & covered
+        if not sel_mask.any():
+            sel_mask = all_mask & covered
+
+        query_count = int(sel_mask.sum())
+        if query_count > 0 and cand_count > 0:
+            sel_words = words[sel_mask]
+            sel_subjects = subjects[sel_mask]
+            ranks = retrieval_ranks(
+                pred_tensor[sel_mask],
+                sel_words,
+                bank,
+                vocab_list,
+            )
+            hits1 = (ranks <= 1.0).astype(np.float64)
+            hits5 = (ranks <= 5.0).astype(np.float64)
+            hits10 = (ranks <= 10.0).astype(np.float64)
+            w_top1 = float(mean_by_target(hits1, sel_words))
+            w_top5 = float(mean_by_target(hits5, sel_words))
+            w_top10 = float(mean_by_target(hits10, sel_words))
+            mi_top1 = float(np.mean(hits1))
+            mi_top5 = float(np.mean(hits5))
+            mi_top10 = float(np.mean(hits10))
+            subj_word_macros: list[float] = []
+            for s_id in sorted(set(sel_subjects.tolist())):
+                sm = sel_subjects == s_id
+                if sm.any():
+                    subj_word_macros.append(
+                        float(mean_by_target(hits10[sm], sel_words[sm]))
+                    )
+            s_top10 = float(np.mean(subj_word_macros)) if subj_word_macros else w_top10
+            med_rank = float(np.median(ranks))
+            mrr = float(np.mean(1.0 / ranks))
+            observed_words = int(len(set(sel_words.tolist())))
+        else:
+            w_top1 = w_top5 = w_top10 = 0.0
+            mi_top1 = mi_top5 = mi_top10 = 0.0
+            s_top10 = 0.0
+            med_rank = float(cand_count) if cand_count > 0 else 0.0
+            mrr = 0.0
+            observed_words = 0
+
+        word_macro_vals.append(w_top10)
+        subject_macro_vals.append(s_top10)
+        micro_vals.append(mi_top10)
+        horizons_detail[str(delay)] = {
+            "query_count": query_count,
+            "candidate_count": int(cand_count),
+            "observed_word_count": observed_words,
+            "word_macro_top1": w_top1,
+            "word_macro_top5": w_top5,
+            "word_macro_top10": w_top10,
+            "subject_macro_top10": s_top10,
+            "micro_top1": mi_top1,
+            "micro_top5": mi_top5,
+            "micro_top10": mi_top10,
+            "mean_reciprocal_rank": mrr,
+            "median_rank": med_rank,
+        }
+
+    word_macro_score = float(np.mean(word_macro_vals)) if word_macro_vals else 0.0
+    subject_macro_score = (
+        float(np.mean(subject_macro_vals)) if subject_macro_vals else 0.0
+    )
+    micro_score = float(np.mean(micro_vals)) if micro_vals else 0.0
+    horizons_dict: dict[str, dict] = {}
+    for delay_str, detail in horizons_detail.items():
+        horizons_dict[f"k{delay_str}"] = detail
+        horizons_dict[str(delay_str)] = detail
+
+    return {
+        "selection_metric": "vocab250_word_macro_top10",
+        "selection_score": word_macro_score,
+        "word_macro_selection_score": word_macro_score,
+        "subject_macro_selection_score": subject_macro_score,
+        "micro_selection_score": micro_score,
+        "horizons": horizons_dict,
+        "candidate_count": int(cand_count),
+        "reference_count": int(len(words)),
+        "covered_query_count": int(covered.sum()),
+        "reference_in_vocabulary": float(np.mean(covered)) if len(words) > 0 else 0.0,
+    }
+
+
+build_enriched_vocab250_metrics = _build_enriched_vocab250_metrics
 
 
 def _compute_encoded_evaluation_metrics(

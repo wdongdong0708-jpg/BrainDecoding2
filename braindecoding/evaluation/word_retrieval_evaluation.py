@@ -57,10 +57,12 @@ from braindecoding.evaluation.word_retrieval_cross_model import (
 )
 from braindecoding.evaluation.word_retrieval_metrics import (
     _build_enriched_full_vocabulary_metrics,
+    _build_enriched_vocab250_metrics,
     _compute_encoded_evaluation_metrics,
     _compute_full_vocabulary_horizon_details,
     _score_full_vocabulary_population,
     build_enriched_full_vocabulary_metrics,
+    build_enriched_vocab250_metrics,
     compute_encoded_evaluation_metrics,
     compute_full_vocabulary_horizon_details,
     score_full_vocabulary_population,
@@ -115,6 +117,7 @@ __all__ = [
     "_aggregate_single_stage_multi_seed",
     "_build_common_horizon_event_filter",
     "_build_enriched_full_vocabulary_metrics",
+    "_build_enriched_vocab250_metrics",
     "_compute_encoded_evaluation_metrics",
     "_compute_full_vocabulary_horizon_details",
     "_compute_paired_block_significance",
@@ -137,6 +140,7 @@ __all__ = [
     "apply_multi_seed_control_selection",
     "build_cross_model_paired_comparison",
     "build_enriched_full_vocabulary_metrics",
+    "build_enriched_vocab250_metrics",
     "compute_encoded_evaluation_metrics",
     "compute_full_vocabulary_horizon_details",
     "evaluate_single_stage",

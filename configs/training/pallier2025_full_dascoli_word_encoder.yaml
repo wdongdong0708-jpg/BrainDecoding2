@@ -1,5 +1,5 @@
 # Pallier2025 全量法语 MEG（协议 B / B1：对齐 d'Ascoli et al. 2025 原版单窗 BrainModule）
-# 3.0s 窗 + 0.5s 基线 + clamp=5 + 句级哈希 80/10/10 划分 + 官方 defaults.py 超参 (lr=1e-4, bs=128, fp32, epochs=50, patience=10, full_vocab word-macro)
+# 3.0s 窗 + 0.5s 基线 + clamp=5 + 句级哈希 80/10/10 划分 + 官方 defaults.py 超参 (lr=1e-4, bs=128, fp32, epochs=50, patience=10, vocab250 word-macro)
 # 启动命令：
 #   python -u scripts/derive_dascoli_split.py --dataset pallier2025_full
 #   python -u -m braindecoding train --config configs/training/pallier2025_full_dascoli_word_encoder.yaml \
@@ -34,4 +34,4 @@ training:
   learning_rate: 1.0e-4
   weight_decay: 0.0
   patience: 10
-  early_stop_metric: full_vocab
+  early_stop_metric: vocab250

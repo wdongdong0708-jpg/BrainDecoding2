@@ -230,9 +230,10 @@ def test_dual_protocol_yaml_configs_resolve_expected_contracts():
     assert cfg_a["siamese_debiased"]["eta_train"] == pytest.approx(0.50)
     assert cfg_a["siamese_debiased"]["lambda_null"] == pytest.approx(60.0)
     assert cfg_a["siamese_debiased"]["null_space_excess_tolerance"] == pytest.approx(0.0)
+    assert cfg_a["training"]["early_stop_metric"] == "vocab250"
     assert cfg_a["cache"]["event_table"].replace("\\", "/").endswith("/events/events.csv")
 
-    # 协议 A / R1: 1.0s 章节划分单窗词编码器 (full_vocab word-macro 早停)
+    # 协议 A / R1: 1.0s 章节划分单窗词编码器 (vocab250 word-macro 早停)
     cfg_r1, _ = build_workflow_config(
         "pallier2025_full",
         config_path="configs/training/pallier2025_full_word_encoder.yaml",
@@ -243,9 +244,9 @@ def test_dual_protocol_yaml_configs_resolve_expected_contracts():
     assert cfg_r1["dataset"]["window_seconds"] == pytest.approx(1.0)
     assert cfg_r1["training"]["batch_size"] == 256
     assert cfg_r1["workflow"]["precision"] == "bf16-mixed"
-    assert cfg_r1["training"]["early_stop_metric"] == "full_vocab"
+    assert cfg_r1["training"]["early_stop_metric"] == "vocab250"
 
-    # 协议 B / B1: d'Ascoli 原版 3.0s 单窗 BrainModule (bs=128, fp32/TF32)
+    # 协议 B / B1: d'Ascoli 原版 3.0s 单窗 BrainModule (bs=128, fp32/TF32, vocab250 word-macro 早停)
     cfg_b1, _ = build_workflow_config(
         "pallier2025_full",
         config_path="configs/training/pallier2025_full_dascoli_word_encoder.yaml",
@@ -263,7 +264,7 @@ def test_dual_protocol_yaml_configs_resolve_expected_contracts():
     assert cfg_b1["training"]["learning_rate"] == pytest.approx(1.0e-4)
     assert cfg_b1["training"]["weight_decay"] == pytest.approx(0.0)
     assert cfg_b1["training"]["patience"] == 10
-    assert cfg_b1["training"]["early_stop_metric"] == "full_vocab"
+    assert cfg_b1["training"]["early_stop_metric"] == "vocab250"
     assert cfg_b1["cache"]["event_table"].replace("\\", "/").endswith(
         "/events/events_dascoli_80_10_10.csv"
     )
@@ -300,6 +301,7 @@ def test_dual_protocol_yaml_configs_resolve_expected_contracts():
     assert cfg_b4["dataset"]["window_seconds"] == pytest.approx(3.0)
     assert cfg_b4["model"]["transformer"]["architecture"] == "salience_gated_additive"
     assert cfg_b4["training"]["freeze_brain_encoder_epochs"] == 30
+    assert cfg_b4["training"]["early_stop_metric"] == "vocab250"
     assert cfg_b4["siamese_debiased"]["lambda_null"] == pytest.approx(60.0)
     assert cfg_b4["cache"]["event_table"].replace("\\", "/").endswith(
         "/events/events_dascoli_80_10_10.csv"
@@ -802,12 +804,14 @@ def test_train_pallier_notebook_stage_e_contracts():
     assert "--no-siamese-debiased" in e3_src
     assert "bs=128" in e3_src
     assert "fp32" in e3_src
+    assert "vocab250[word_macro]" in e3_src
     assert "evaluate_dascoli_comparison.py" not in e3_src
     assert "BRAINDECODING_RESULTS_DIR=/content/drive/MyDrive/BrainDecoding_v2/runs" in e3_src
 
     e4_src = "".join(cells_by_id["pal-e4-train-protocol-a-n58"]["source"])
     assert "proto_a_v1_noshift" in e4_src
     assert "--no-siamese-debiased" in e4_src
+    assert "vocab250[word_macro]" in e4_src
     assert "evaluate_dascoli_comparison.py" not in e4_src
     assert "BRAINDECODING_RESULTS_DIR=/content/drive/MyDrive/BrainDecoding_v2/runs" in e4_src
 
@@ -1011,28 +1015,50 @@ def test_pallier_extra_info_sequence_alignment_and_inplace_repair(tmp_path: Path
     assert res_reuse["status"] == "reused"
 
 
-def test_full_vocab_selection_score_uses_word_balanced_macro_top10():
+def test_vocab250_word_macro_and_full_vocab_subject_macro_early_stop_contracts():
     from types import SimpleNamespace
 
     from braindecoding.evaluation.word_retrieval_metrics import (
         _build_enriched_full_vocabulary_metrics,
+        _build_enriched_vocab250_metrics,
+    )
+    from braindecoding.training.workflow_runner import _resolve_early_stop_target
+
+    assert _resolve_early_stop_target("vocab250") == ("vocab250", "vocab250[word_macro]")
+    assert _resolve_early_stop_target("v250_macro") == ("vocab250", "vocab250[word_macro]")
+    assert _resolve_early_stop_target("full_vocab") == (
+        "full_vocab",
+        "full_vocab[subject_macro]",
+    )
+    assert _resolve_early_stop_target("legacy50") == ("legacy50", "legacy50")
+    assert _resolve_early_stop_target(None, siamese_enabled=True) == (
+        "full_vocab",
+        "full_vocab[subject_macro]",
+    )
+    assert _resolve_early_stop_target(None, siamese_enabled=False) == (
+        "legacy50",
+        "legacy50",
     )
 
-    # 构造高频词偏置场景：词0占20次查询全命中(rank=1)，词1..4各占1次查询全未命中(rank>50)
-    # micro / subject_macro Top-10 = 20/24 = 0.8333...
-    # word_macro Top-10 = 1/5 = 0.20
+    # 构造高频词偏置 + 词表外单句长尾词场景：
+    # vocab250_bank 含 60 个词（v_00..v_59）；词0占20次查询全命中(rank=1)，词1..4各占1次查询全未命中(rank>50)
+    # 另加 1 个不在 vocab250_bank 内的长尾生僻词 tail_rare（全词表内包含但在 vocab250 查询中被过滤）
     dim = 8
-    vocab_words = [f"v_{i:02d}" for i in range(60)]
-    vocab_emb = np.zeros((len(vocab_words), dim), dtype=np.float32)
+    vocab250_words = [f"v_{i:02d}" for i in range(60)]
+    full_vocab_words = vocab250_words + ["tail_rare"]
+    vocab_emb = np.zeros((len(full_vocab_words), dim), dtype=np.float32)
     vocab_emb[0, 0] = 1.0
-    for i in range(1, len(vocab_words)):
+    for i in range(1, len(vocab250_words)):
         angle = 0.05 * i
         vocab_emb[i, 1] = float(np.cos(angle))
         vocab_emb[i, 2] = float(np.sin(angle))
-    query_words = ["v_00"] * 20 + ["v_01", "v_02", "v_03", "v_04"]
+    vocab_emb[-1, 3] = 1.0  # tail_rare 正交于所有 v_00..v_59
+
+    query_words = ["v_00"] * 20 + ["v_01", "v_02", "v_03", "v_04", "tail_rare"]
     preds = np.zeros((len(query_words), dim), dtype=np.float32)
     preds[:20, 0] = 1.0
-    preds[20:, 1] = -1.0  # 与 v_01..v_04 (cos≈+1) 负相关，排在 v_32..v_59 之后 (rank > 50)
+    preds[20:24, 1] = -1.0  # v_01..v_04 排在 v_32..v_59 之后 (rank > 50)
+    preds[24, 3] = 1.0  # tail_rare 在全词表里精确命中 (rank = 1)，但不应混入 vocab250
     event_ids = [f"ev-{i:04d}" for i in range(len(query_words))]
     subjects = ["sub-01"] * len(query_words)
 
@@ -1043,19 +1069,30 @@ def test_full_vocab_selection_score_uses_word_balanced_macro_top10():
         "revision_availability_masks": {0: torch.ones(len(query_words), dtype=torch.bool)},
     }
     eval_ds = SimpleNamespace(
-        embedding_map={w: vocab_emb[idx] for idx, w in enumerate(vocab_words)},
+        embedding_map={w: vocab_emb[idx] for idx, w in enumerate(full_vocab_words)},
         table=pd.DataFrame({"event_id": event_ids, "subject_id": subjects}),
     )
 
-    enriched = _build_enriched_full_vocabulary_metrics(
+    # 1. vocab250 严格保留固定 60 词候选库，排除 tail_rare 查询，且 selection_score 为 Word-Balanced Macro Top-10 (1/5=0.20)
+    v250 = _build_enriched_vocab250_metrics(strict_encoded, eval_ds, vocab250_words)
+    assert v250["selection_metric"] == "vocab250_word_macro_top10"
+    assert v250["candidate_count"] == 60
+    assert v250["covered_query_count"] == 24
+    assert v250["selection_score"] == pytest.approx(0.20, abs=1e-6)
+    assert v250["word_macro_selection_score"] == pytest.approx(0.20, abs=1e-6)
+    assert v250["micro_selection_score"] == pytest.approx(20.0 / 24.0, abs=1e-6)
+    assert v250["horizons"]["0"]["observed_word_count"] == 5
+
+    # 2. full_vocabulary 恢复为分被试等权微平均 Top-10 ((20+1)/25=0.84)，同时保留 word_macro (2/6=0.3333) 供观测审计
+    fv = _build_enriched_full_vocabulary_metrics(
         strict_encoded,
         eval_ds,
-        vocab_words,
+        full_vocab_words,
     )
-    assert enriched["selection_metric"] == "full_vocab_word_macro_top10"
-    assert enriched["selection_score"] == pytest.approx(0.20, abs=1e-6)
-    assert enriched["word_macro_selection_score"] == pytest.approx(0.20, abs=1e-6)
-    assert enriched["subject_macro_selection_score"] == pytest.approx(20.0 / 24.0, abs=1e-6)
-    h0 = enriched["horizons"]["0"]
-    assert h0["word_macro_top10"] == pytest.approx(0.20, abs=1e-6)
-    assert h0["subject_macro_top10"] == pytest.approx(20.0 / 24.0, abs=1e-6)
+    assert fv["selection_metric"] == "full_vocab_subject_macro_top10"
+    assert fv["selection_score"] == pytest.approx(21.0 / 25.0, abs=1e-6)
+    assert fv["subject_macro_selection_score"] == pytest.approx(21.0 / 25.0, abs=1e-6)
+    assert fv["word_macro_selection_score"] == pytest.approx(2.0 / 6.0, abs=1e-6)
+    h0 = fv["horizons"]["0"]
+    assert h0["word_macro_top10"] == pytest.approx(2.0 / 6.0, abs=1e-6)
+    assert h0["subject_macro_top10"] == pytest.approx(21.0 / 25.0, abs=1e-6)
