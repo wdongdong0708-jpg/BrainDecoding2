@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-10-17T17:42:27Z",
-  "updated_at": "2026-11-30T06:24:05Z",
+  "updated_at": "2026-11-30T08:23:18Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -29,9 +29,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "34344db84202e5e56eb06db5e1cb042c4c22c52ec27d17c23202d71c2b84d217",
-      "size": 47591,
-      "normalized_sha256": "34344db84202e5e56eb06db5e1cb042c4c22c52ec27d17c23202d71c2b84d217"
+      "sha256": "986b567f9a24b0c09c168eab5b40a4b121e7a3d8aab482ca030eb9ec2ddcabf3",
+      "size": 47770,
+      "normalized_sha256": "986b567f9a24b0c09c168eab5b40a4b121e7a3d8aab482ca030eb9ec2ddcabf3"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -323,15 +323,15 @@
     },
     "braindecoding/evaluation/word_retrieval_evaluation.py": {
       "role": "index",
-      "sha256": "79987a4cc52064ac466c55c72ff5b83a15dfbf3a623eef8d2ef2ce08b8ee399f",
-      "size": 5621,
-      "normalized_sha256": "79987a4cc52064ac466c55c72ff5b83a15dfbf3a623eef8d2ef2ce08b8ee399f"
+      "sha256": "a24ea384f3cc73bb1b0388a8ca77a6e6303bf0d710c89e02189c271a9bc4ae28",
+      "size": 5775,
+      "normalized_sha256": "a24ea384f3cc73bb1b0388a8ca77a6e6303bf0d710c89e02189c271a9bc4ae28"
     },
     "braindecoding/evaluation/word_retrieval_metrics.py": {
       "role": "index",
-      "sha256": "d647a6a7f8bf1a0990db2121e96719b6b39f80851929d5a773ff2255e43ca63a",
-      "size": 52394,
-      "normalized_sha256": "d647a6a7f8bf1a0990db2121e96719b6b39f80851929d5a773ff2255e43ca63a"
+      "sha256": "5f2f53c0c27ec13197e4ec81facf9bbdb1886648890ff991e152dc1c11366c30",
+      "size": 58443,
+      "normalized_sha256": "5f2f53c0c27ec13197e4ec81facf9bbdb1886648890ff991e152dc1c11366c30"
     },
     "braindecoding/evaluation/word_retrieval_multiseed.py": {
       "role": "index",
@@ -599,9 +599,9 @@
     },
     "braindecoding/training/workflow_runner.py": {
       "role": "index",
-      "sha256": "d2d0ce81f1e4f07b32f27559d68db328391e37afc71f53503771e07c0d43e92e",
-      "size": 127134,
-      "normalized_sha256": "d2d0ce81f1e4f07b32f27559d68db328391e37afc71f53503771e07c0d43e92e"
+      "sha256": "95c9befd42e8d72ae71c5310f32feead4807cfe70bfbef0df12f5b9f3867bf36",
+      "size": 129902,
+      "normalized_sha256": "95c9befd42e8d72ae71c5310f32feead4807cfe70bfbef0df12f5b9f3867bf36"
     },
     "configs/controls/common_mode_subtraction/chineseeeg2_common_mode_subtraction_control.yaml": {
       "role": "observe",
@@ -1216,9 +1216,9 @@
     },
     "scripts/colab/train_pallier.ipynb": {
       "role": "index",
-      "sha256": "e71b144617b340087ea5241dfe87b447f9082345ec3fd4e30b488ed4c60fba14",
-      "size": 42864,
-      "normalized_sha256": "e71b144617b340087ea5241dfe87b447f9082345ec3fd4e30b488ed4c60fba14"
+      "sha256": "cb936353a3294b2d4d244c5bd4ac4617844939cfc7562ea3f84a240c18af4780",
+      "size": 42856,
+      "normalized_sha256": "cb936353a3294b2d4d244c5bd4ac4617844939cfc7562ea3f84a240c18af4780"
     },
     "scripts/colab_setup.py": {
       "role": "index",
