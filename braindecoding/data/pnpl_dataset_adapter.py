@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import difflib
 from functools import lru_cache
 import gc
 import hashlib
@@ -1008,6 +1009,120 @@ def _resolve_pnpl_h5_path(pnpl_dataset: Any, run_key: tuple[str, str, str, str])
     return path
 
 
+PALLIER_EXTRA_INFO_MIN_MATCH_RATIO = 0.95
+
+
+def load_pallier_extra_info_file(extra_path: str | Path) -> pd.DataFrame | None:
+    """读取单个 Pallier2025 ``task-listen_run-XX_extra_info.tsv`` 并滤除空词行。"""
+    path = Path(extra_path)
+    if not path.is_file():
+        return None
+    header = path.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+    sep = "\t" if header.count("\t") > header.count(",") else ","
+    df = pd.read_csv(path, sep=sep)
+    if "word" not in df.columns:
+        return None
+    words = df["word"].map(lambda w: _normalize_token(w, preserve_accents=True))
+    filtered = df.loc[words.ne("")].reset_index(drop=True).copy()
+    filtered["_norm_word"] = words.loc[words.ne("")].to_numpy()
+    return filtered
+
+
+def align_pallier_words_to_extra_info(
+    norm_words: Sequence[str],
+    extra_df: pd.DataFrame,
+    *,
+    min_match_ratio: float = PALLIER_EXTRA_INFO_MIN_MATCH_RATIO,
+) -> dict[str, Any]:
+    """将单条录音词序列对齐到官方 ``extra_info.tsv``（精确快路径 + SequenceMatcher >=95% 对齐）。
+
+    对齐 d'Ascoli et al. (2025) ``pallier2023.py`` 的 ``match_list > 0.95`` 契约：
+    对含个别漏词/多词/微差录音仍准确映射至官方 ``sequence_id``，极少数未匹配边界词
+    按最近已对齐邻词继承 ``sequence_id``，彻底避免回退 ``pause_gap`` 造成跨被试句编号错位。
+    """
+    word_list = [str(w) for w in norm_words]
+    n_words = len(word_list)
+    if n_words == 0 or extra_df is None or len(extra_df) == 0:
+        return {"aligned": False, "mode": "empty", "match_ratio": 0.0}
+
+    if "_norm_word" in extra_df.columns:
+        extra_norm = extra_df["_norm_word"].astype(str).tolist()
+    else:
+        extra_norm = extra_df["word"].map(
+            lambda w: _normalize_token(w, preserve_accents=True)
+        ).tolist()
+
+    has_seq = "sequence_id" in extra_df.columns
+    has_pos = "pos" in extra_df.columns
+    has_content = "content_word" in extra_df.columns
+
+    def _extract_fields(mapping: Sequence[int], mode: str, ratio: float) -> dict[str, Any]:
+        idx_arr = np.asarray(mapping, dtype=np.int64)
+        out: dict[str, Any] = {
+            "aligned": True,
+            "mode": mode,
+            "match_ratio": float(ratio),
+            "mapping": list(mapping),
+        }
+        if has_seq:
+            out["sequence_ids"] = extra_df["sequence_id"].iloc[idx_arr].tolist()
+        if has_pos:
+            out["pos"] = extra_df["pos"].iloc[idx_arr].fillna("").astype(str).tolist()
+        if has_content:
+            out["content_word"] = [
+                _parse_bool(v) for v in extra_df["content_word"].iloc[idx_arr].tolist()
+            ]
+        return out
+
+    if len(extra_norm) == n_words and extra_norm == word_list:
+        return _extract_fields(list(range(n_words)), mode="exact", ratio=1.0)
+
+    matcher = difflib.SequenceMatcher(None, word_list, extra_norm, autojunk=False)
+    mapped: list[int | None] = [None] * n_words
+    matched_count = 0
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                mapped[i1 + offset] = j1 + offset
+            matched_count += i2 - i1
+
+    match_ratio = matched_count / float(n_words)
+    if matched_count == 0 or match_ratio < float(min_match_ratio):
+        return {
+            "aligned": False,
+            "mode": "unaligned",
+            "match_ratio": float(match_ratio),
+        }
+
+    matched_positions = [idx for idx, val in enumerate(mapped) if val is not None]
+    filled: list[int] = [0] * n_words
+    cursor = 0
+    n_matched = len(matched_positions)
+    for idx in range(n_words):
+        val = mapped[idx]
+        if val is not None:
+            filled[idx] = val
+            while cursor + 1 < n_matched and matched_positions[cursor] < idx:
+                cursor += 1
+            continue
+        while cursor < n_matched and matched_positions[cursor] < idx:
+            cursor += 1
+        right_pos = matched_positions[cursor] if cursor < n_matched else None
+        left_pos = matched_positions[cursor - 1] if cursor > 0 else None
+        if left_pos is not None and right_pos is not None:
+            chosen = left_pos if (idx - left_pos) <= (right_pos - idx) else right_pos
+        elif left_pos is not None:
+            chosen = left_pos
+        else:
+            assert right_pos is not None
+            chosen = right_pos
+        chosen_extra = mapped[chosen]
+        assert chosen_extra is not None
+        filled[idx] = chosen_extra
+
+    return _extract_fields(filled, mode="sequence_matcher", ratio=match_ratio)
+
+
 def _load_optional_pallier_extra_info(
     pnpl_dataset: Any,
     run: str,
@@ -1020,15 +1135,7 @@ def _load_optional_pallier_extra_info(
         return None
     run_num = _strip_prefix(run, "run-").zfill(2)
     extra_path = Path(data_path) / "sourcedata" / f"task-listen_run-{run_num}_extra_info.tsv"
-    if not extra_path.is_file():
-        return None
-    header = extra_path.read_text(encoding="utf-8", errors="replace").splitlines()[0]
-    sep = "\t" if header.count("\t") > header.count(",") else ","
-    df = pd.read_csv(extra_path, sep=sep)
-    if "word" not in df.columns:
-        return None
-    words = df["word"].map(lambda w: _normalize_token(w, preserve_accents=True))
-    return df.loc[words.ne("")].reset_index(drop=True)
+    return load_pallier_extra_info_file(extra_path)
 
 
 def extract_run_word_events(
@@ -1145,19 +1252,22 @@ def extract_run_word_events(
         else [False] * len(word_df)
     )
 
+    unaligned_extra_fallback = False
     if canonical == "pallier2025_full" and explicit_sents is None and pnpl_dataset is not None:
         extra_df = _load_optional_pallier_extra_info(pnpl_dataset, run)
-        if extra_df is not None and len(extra_df) == len(word_df):
-            extra_norm = extra_df["word"].map(
-                lambda w: _normalize_token(w, preserve_accents=True)
-            ).tolist()
-            if extra_norm == norm_words.tolist():
-                if "sequence_id" in extra_df.columns:
-                    explicit_sents = extra_df["sequence_id"].tolist()
-                if "pos" in extra_df.columns:
-                    pos_values = extra_df["pos"].fillna("").astype(str).tolist()
-                if "content_word" in extra_df.columns:
-                    content_values = [_parse_bool(v) for v in extra_df["content_word"]]
+        if extra_df is not None:
+            alignment = align_pallier_words_to_extra_info(
+                norm_words.tolist(), extra_df
+            )
+            if alignment.get("aligned"):
+                if "sequence_ids" in alignment:
+                    explicit_sents = alignment["sequence_ids"]
+                if "pos" in alignment:
+                    pos_values = alignment["pos"]
+                if "content_word" in alignment:
+                    content_values = alignment["content_word"]
+            else:
+                unaligned_extra_fallback = True
 
     context_suffixes = _group_context_indices(
         onsets,
@@ -1166,6 +1276,8 @@ def extract_run_word_events(
         pause_gap_seconds=pause_gap_seconds,
         max_context_words=max_context_words,
     )
+    if unaligned_extra_fallback:
+        context_suffixes = [f"unaligned-{sub_id}-{suffix}" for suffix in context_suffixes]
 
     source_first_samp = int(signal_metadata["source_first_samp"])
     source_sfreq = float(signal_metadata["source_sampling_rate_hz"])

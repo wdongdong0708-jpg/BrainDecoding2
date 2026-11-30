@@ -232,7 +232,20 @@ def test_dual_protocol_yaml_configs_resolve_expected_contracts():
     assert cfg_a["siamese_debiased"]["null_space_excess_tolerance"] == pytest.approx(0.0)
     assert cfg_a["cache"]["event_table"].replace("\\", "/").endswith("/events/events.csv")
 
-    # 协议 B / B1: d'Ascoli 原版 3.0s 单窗 BrainModule
+    # 协议 A / R1: 1.0s 章节划分单窗词编码器 (full_vocab word-macro 早停)
+    cfg_r1, _ = build_workflow_config(
+        "pallier2025_full",
+        config_path="configs/training/pallier2025_full_word_encoder.yaml",
+        seed=0,
+    )
+    assert cfg_r1["workflow"]["stage"] == "word"
+    assert cfg_r1["model"]["use_transformer"] is False
+    assert cfg_r1["dataset"]["window_seconds"] == pytest.approx(1.0)
+    assert cfg_r1["training"]["batch_size"] == 256
+    assert cfg_r1["workflow"]["precision"] == "bf16-mixed"
+    assert cfg_r1["training"]["early_stop_metric"] == "full_vocab"
+
+    # 协议 B / B1: d'Ascoli 原版 3.0s 单窗 BrainModule (bs=128, fp32/TF32)
     cfg_b1, _ = build_workflow_config(
         "pallier2025_full",
         config_path="configs/training/pallier2025_full_dascoli_word_encoder.yaml",
@@ -243,8 +256,10 @@ def test_dual_protocol_yaml_configs_resolve_expected_contracts():
     assert cfg_b1["dataset"]["window_seconds"] == pytest.approx(3.0)
     assert cfg_b1["dataset"]["baseline_seconds"] == pytest.approx(0.5)
     assert cfg_b1["dataset"]["clamp"] == pytest.approx(5.0)
+    assert cfg_b1["workflow"]["precision"] == "fp32"
+    assert cfg_b1["training"]["precision"] == "fp32"
     assert cfg_b1["training"]["epochs"] == 50
-    assert cfg_b1["training"]["batch_size"] == 64
+    assert cfg_b1["training"]["batch_size"] == 128
     assert cfg_b1["training"]["learning_rate"] == pytest.approx(1.0e-4)
     assert cfg_b1["training"]["weight_decay"] == pytest.approx(0.0)
     assert cfg_b1["training"]["patience"] == 10
@@ -555,6 +570,20 @@ def test_cli_cache_parses_repeatable_exclude_run_keys_and_bad_run_constants():
     )
     assert args.exclude_run_key == ["21,01,listen,08", "23,01,listen,01"]
 
+    from braindecoding.evaluation.dascoli_comparison_evaluation import (
+        build_parser as build_eval_parser,
+    )
+
+    eval_args = build_eval_parser().parse_args(
+        [
+            "--model",
+            "B1=dummy.ckpt",
+            "--shift-seconds",
+            "-10,-20,-30,-40",
+        ]
+    )
+    assert eval_args.shift_seconds == "-10,-20,-30,-40"
+
 
 def test_pallier_fast_direct_reuses_npy_with_metadata_only_prefetch(
     tmp_path: Path, monkeypatch
@@ -759,9 +788,20 @@ def test_train_pallier_notebook_stage_e_contracts():
     assert "features_pallier2025_full_n58.tar" in e1_src
     assert "_staging_pallier_n58" in e1_src
 
+    e2_src = "".join(cells_by_id["pal-e2-gpu-unpack-split"]["source"])
+    for token in (
+        "derive_dascoli_split.py",
+        "--extra-info-dir",
+        "--download-extra-info",
+        "--update-source-events",
+    ):
+        assert token in e2_src
+
     e3_src = "".join(cells_by_id["pal-e3-train-protocol-b-n58"]["source"])
     assert "proto_b_dascoli_b4_v1_noshift" in e3_src
     assert "--no-siamese-debiased" in e3_src
+    assert "bs=128" in e3_src
+    assert "fp32" in e3_src
     assert "evaluate_dascoli_comparison.py" not in e3_src
     assert "BRAINDECODING_RESULTS_DIR=/content/drive/MyDrive/BrainDecoding_v2/runs" in e3_src
 
@@ -784,3 +824,238 @@ def test_train_pallier_notebook_stage_e_contracts():
         "pallier2025_n58_protocol_a_dascoli_compare_seed0.json",
     ):
         assert token in e5_src
+
+
+def test_stage1_loader_group_column_prevents_multi_subject_sentence_collapse():
+    from braindecoding.data.word_window_dataset import RUNTIME_CONTEXT_COLUMN
+    from braindecoding.training.meg_word_task import loader_group_column
+    from braindecoding.training.word_encoder_training import SentenceBatchSampler
+
+    for rel_cfg in (
+        "configs/training/pallier2025_full_dascoli_word_encoder.yaml",
+        "configs/training/pallier2025_full_word_encoder.yaml",
+    ):
+        cfg, _ = build_workflow_config("pallier2025_full", config_path=rel_cfg, seed=0)
+        assert cfg["model"]["use_transformer"] is False
+        assert loader_group_column(cfg) == RUNTIME_CONTEXT_COLUMN
+
+    # 模拟 20 名被试听同一 40 句（每句 10 个独特词），验证录音级 runtime_context_uid 消除批内唯一词坍缩
+    n_subjects = 20
+    n_sentences = 40
+    words_per_sentence = 10
+    words = []
+    shared_sent_ids = []
+    runtime_ctx_ids = []
+    for s_idx in range(n_subjects):
+        rec = f"sub-{s_idx + 1:02d}/run-01"
+        for sent_idx in range(n_sentences):
+            sent_uid = f"pallier2025|run-01|sent-{sent_idx:04d}"
+            rt_uid = f"{rec}::{sent_uid}"
+            for w_idx in range(words_per_sentence):
+                words.append(f"w_{sent_idx:02d}_{w_idx:02d}")
+                shared_sent_ids.append(sent_uid)
+                runtime_ctx_ids.append(rt_uid)
+
+    sampler_old = SentenceBatchSampler(shared_sent_ids, batch_size=128, shuffle=True, seed=0)
+    sampler_new = SentenceBatchSampler(runtime_ctx_ids, batch_size=128, shuffle=True, seed=0)
+    mean_uniq_old = float(np.mean([len({words[i] for i in b}) for b in sampler_old]))
+    mean_uniq_new = float(np.mean([len({words[i] for i in b}) for b in sampler_new]))
+    # 旧分组把 20 名被试的同一 10 词句打包进一个 200 样本批，唯一词仅 10 个
+    assert mean_uniq_old == pytest.approx(float(words_per_sentence))
+    # 录音级分组按 (recording, sentence) 打包，每批混合 ~12 条不同录音的不同句子，唯一词显著提升
+    assert mean_uniq_new > 80.0
+
+
+def test_pallier_extra_info_sequence_alignment_and_inplace_repair(tmp_path: Path):
+    from braindecoding.data.derived_cache import (
+        event_manifest_path,
+        sha256_file,
+        stable_sha256,
+        validate_event_product,
+    )
+
+    events_dir = tmp_path / "pallier2025_full" / "events"
+    extra_dir = tmp_path / "extra_info"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    extra_dir.mkdir(parents=True, exist_ok=True)
+
+    # 构造 20 句 x 5 词 = 100 词官方 extra_info.tsv
+    extra_rows = []
+    base_words: list[str] = []
+    for sent_id in range(20):
+        for pos in range(5):
+            w = f"mot_{sent_id:02d}_{pos}"
+            base_words.append(w)
+            extra_rows.append(
+                {
+                    "word": w,
+                    "sequence_id": sent_id,
+                    "pos": "NOUN" if pos % 2 == 0 else "DET",
+                    "content_word": pos % 2 == 0,
+                }
+            )
+    pd.DataFrame(extra_rows).to_csv(
+        extra_dir / "task-listen_run-01_extra_info.tsv",
+        sep="\t",
+        index=False,
+        encoding="utf-8",
+    )
+
+    # 3 名被试：sub-01 精确匹配；sub-02 缺 2 词且材料编号被指纹改写；sub-03 严重失配 (<95%)
+    subject_specs = [
+        ("sub-01", "pallier2025|run-01", base_words),
+        (
+            "sub-02",
+            "pallier2025_full|sub-02/run-01|material",
+            [w for idx, w in enumerate(base_words) if idx not in (12, 67)],
+        ),
+        ("sub-03", "pallier2025_full|sub-03/run-01|material", [f"noise_{i:03d}" for i in range(100)]),
+    ]
+    rows = []
+    eid = 0
+    for subj, mat_id, w_list in subject_specs:
+        rec = f"pallier2025_full|{subj}/run-01"
+        for idx, w in enumerate(w_list):
+            rows.append(
+                {
+                    "事件编号": f"ev-{eid:06d}",
+                    "数据集": "pallier2025_full",
+                    "受试者": subj,
+                    "会话": "ses-01",
+                    "运行编号": "run-01",
+                    "记录编号": rec,
+                    "记录内序号": idx,
+                    "材料编号": mat_id,
+                    "上下文编号": f"{mat_id}|sent-0000",
+                    "划分单元": "pallier2025|run-01",
+                    "数据划分": "train",
+                    "词": w,
+                    "标准词": w,
+                    "开始时间": float(idx * 0.5),
+                    "结束时间": float(idx * 0.5 + 0.3),
+                    "词性": "UNKNOWN",
+                    "是否内容词": True,
+                    "是否可训练": True,
+                    "排除原因": "",
+                    "信号相对路径": f"{subj}/run-01.npy",
+                }
+            )
+            eid += 1
+
+    src_csv = events_dir / "events.csv"
+    pd.DataFrame(rows).to_csv(src_csv, index=False, encoding="utf-8", lineterminator="\n")
+    # 写入配套 events.manifest.json 以验证原地更新同步维护 manifest 摘要一致性
+    src_manifest_file = event_manifest_path(src_csv)
+    init_manifest = {
+        "schema_version": 1,
+        "dataset": "pallier2025_full",
+        "event_table": src_csv.name,
+        "event_table_sha256": sha256_file(src_csv),
+        "audit": {},
+    }
+    init_manifest["manifest_sha256"] = stable_sha256(init_manifest)
+    src_manifest_file.write_text(json.dumps(init_manifest), encoding="utf-8")
+
+    # 先无 extra_info 派生（模拟旧流程），再传入 extra_info_dir + update_source_event_table=True 触发原地修复
+    out_csv = events_dir / "events_dascoli_80_10_10.csv"
+    res_old = derive_dascoli_event_table_file(
+        dataset="pallier2025_full",
+        source_event_table=src_csv,
+        output_event_table=out_csv,
+    )
+    assert res_old["status"] == "created"
+
+    res_repaired = derive_dascoli_event_table_file(
+        dataset="pallier2025_full",
+        source_event_table=src_csv,
+        output_event_table=out_csv,
+        extra_info_dir=extra_dir,
+        update_source_event_table=True,
+    )
+    assert res_repaired["status"] == "created"
+    assert res_repaired["source_event_table_updated"] is True
+    audit = res_repaired["extra_info_repair"]
+    assert audit["recordings_exact"] == 1
+    assert audit["recordings_sequence_aligned"] == 1
+    assert audit["recordings_unaligned_fallback"] == 1
+    assert audit["changed_rows"] > 0
+
+    # events.manifest.json 摘要已同步更新，validate_event_product 必须通过
+    validated_manifest = validate_event_product(src_csv)
+    assert validated_manifest["event_table_sha256"] == sha256_file(src_csv)
+
+    # 验证 sub-01 与 sub-02 共享相同官方 sent-XXXX 且同句落入同一划分，sub-03 严格隔离前缀
+    repaired_df = pd.read_csv(out_csv, keep_default_na=False)
+    validate_event_table(repaired_df)
+    sub1_ctx = set(repaired_df.loc[repaired_df["受试者"] == "sub-01", "上下文编号"])
+    sub2_ctx = set(repaired_df.loc[repaired_df["受试者"] == "sub-02", "上下文编号"])
+    sub3_ctx = set(repaired_df.loc[repaired_df["受试者"] == "sub-03", "上下文编号"])
+    assert len(sub1_ctx) == 20
+    assert sub1_ctx == sub2_ctx
+    assert all("|sent-" in c for c in sub1_ctx)
+    assert all("|unaligned-sub-03-" in c for c in sub3_ctx)
+    assert sub1_ctx.isdisjoint(sub3_ctx)
+    # 同一句在 sub-01 与 sub-02 中划分完全一致
+    for ctx_id in sub1_ctx:
+        splits = set(repaired_df.loc[repaired_df["上下文编号"] == ctx_id, "数据划分"])
+        assert len(splits) == 1
+
+    # 同签名再次调用必须命中幂等复用
+    res_reuse = derive_dascoli_event_table_file(
+        dataset="pallier2025_full",
+        source_event_table=src_csv,
+        output_event_table=out_csv,
+        extra_info_dir=extra_dir,
+        update_source_event_table=True,
+    )
+    assert res_reuse["status"] == "reused"
+
+
+def test_full_vocab_selection_score_uses_word_balanced_macro_top10():
+    from types import SimpleNamespace
+
+    from braindecoding.evaluation.word_retrieval_metrics import (
+        _build_enriched_full_vocabulary_metrics,
+    )
+
+    # 构造高频词偏置场景：词0占20次查询全命中(rank=1)，词1..4各占1次查询全未命中(rank>50)
+    # micro / subject_macro Top-10 = 20/24 = 0.8333...
+    # word_macro Top-10 = 1/5 = 0.20
+    dim = 8
+    vocab_words = [f"v_{i:02d}" for i in range(60)]
+    vocab_emb = np.zeros((len(vocab_words), dim), dtype=np.float32)
+    vocab_emb[0, 0] = 1.0
+    for i in range(1, len(vocab_words)):
+        angle = 0.05 * i
+        vocab_emb[i, 1] = float(np.cos(angle))
+        vocab_emb[i, 2] = float(np.sin(angle))
+    query_words = ["v_00"] * 20 + ["v_01", "v_02", "v_03", "v_04"]
+    preds = np.zeros((len(query_words), dim), dtype=np.float32)
+    preds[:20, 0] = 1.0
+    preds[20:, 1] = -1.0  # 与 v_01..v_04 (cos≈+1) 负相关，排在 v_32..v_59 之后 (rank > 50)
+    event_ids = [f"ev-{i:04d}" for i in range(len(query_words))]
+    subjects = ["sub-01"] * len(query_words)
+
+    strict_encoded = {
+        "words": query_words,
+        "event_ids": event_ids,
+        "revision_predictions": {0: torch.from_numpy(preds)},
+        "revision_availability_masks": {0: torch.ones(len(query_words), dtype=torch.bool)},
+    }
+    eval_ds = SimpleNamespace(
+        embedding_map={w: vocab_emb[idx] for idx, w in enumerate(vocab_words)},
+        table=pd.DataFrame({"event_id": event_ids, "subject_id": subjects}),
+    )
+
+    enriched = _build_enriched_full_vocabulary_metrics(
+        strict_encoded,
+        eval_ds,
+        vocab_words,
+    )
+    assert enriched["selection_metric"] == "full_vocab_word_macro_top10"
+    assert enriched["selection_score"] == pytest.approx(0.20, abs=1e-6)
+    assert enriched["word_macro_selection_score"] == pytest.approx(0.20, abs=1e-6)
+    assert enriched["subject_macro_selection_score"] == pytest.approx(20.0 / 24.0, abs=1e-6)
+    h0 = enriched["horizons"]["0"]
+    assert h0["word_macro_top10"] == pytest.approx(0.20, abs=1e-6)
+    assert h0["subject_macro_top10"] == pytest.approx(20.0 / 24.0, abs=1e-6)

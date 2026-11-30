@@ -200,6 +200,9 @@ def _compute_full_vocabulary_horizon_details(
                 "top10": float(np.mean(r_s <= 10.0)),
             }
         horizons_detail[str(delay)] = {
+            "word_macro_top10": float(
+                common_stats["word_macro_recall_at_10"]
+            ),
             "subject_macro_top10": float(
                 common_stats["subject_equal_macro_recall_at_10"]
             ),
@@ -217,11 +220,19 @@ def _build_enriched_full_vocabulary_metrics(
     eval_ds,
     vocabulary: list[str],
 ) -> dict:
-    """构建同时兼容历史 k0/k1/k2 与数值键 0/1/2 且包含 all_targets/common_targets 的全词表指标字典（单遍计算无重复排名）。"""
+    """构建同时兼容历史 k0/k1/k2 与数值键 0/1/2 且包含 all_targets/common_targets 的全词表指标字典（单遍计算无重复排名）。
+
+    ``selection_score`` 统一取全词表 **Word-Balanced Macro Top-10**（对齐 d'Ascoli et al. 2025 的
+    ``val_retrieval_acc10_size=all_macro``），避免高频词主导的 Micro 指标导致早停偏早；
+    同时保留 ``subject_macro_selection_score`` 与各视界 ``subject_macro_top10`` 供观测兼容。
+    """
     horizon_details = _compute_full_vocabulary_horizon_details(
         strict_encoded, eval_ds, vocabulary
     )
-    selection_vals = [
+    word_macro_vals = [
+        float(d["word_macro_top10"]) for d in horizon_details.values()
+    ]
+    subject_macro_vals = [
         float(d["subject_macro_top10"]) for d in horizon_details.values()
     ]
     common_mask = np.logical_and.reduce(
@@ -234,10 +245,15 @@ def _build_enriched_full_vocabulary_metrics(
         [str(w) for w in strict_encoded["words"]], dtype=object
     )
     covered = np.isin(words, [str(w) for w in vocabulary])
+    word_macro_score = float(np.mean(word_macro_vals)) if word_macro_vals else 0.0
+    subject_macro_score = (
+        float(np.mean(subject_macro_vals)) if subject_macro_vals else 0.0
+    )
     base_full: dict[str, object] = {
-        "selection_score": float(np.mean(selection_vals))
-        if selection_vals
-        else 0.0,
+        "selection_metric": "full_vocab_word_macro_top10",
+        "selection_score": word_macro_score,
+        "word_macro_selection_score": word_macro_score,
+        "subject_macro_selection_score": subject_macro_score,
         "horizons": {},
         "candidate_count": int(len(vocabulary)),
         "all_reference_words_retained": True,
@@ -539,7 +555,10 @@ def _compute_encoded_evaluation_metrics(
     fv_subj_top10 = float(
         full_block.get(
             "subject_equal_macro_recall_at_10",
-            full_vocab.get("selection_score", 0.0),
+            full_vocab.get(
+                "subject_macro_selection_score",
+                full_vocab.get("selection_score", 0.0),
+            ),
         )
     )
     fv_word_top10 = float(full_block.get("word_macro_recall_at_10", 0.0))

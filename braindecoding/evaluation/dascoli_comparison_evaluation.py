@@ -15,6 +15,7 @@ import argparse
 import gc
 import json
 from pathlib import Path
+import re
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -1228,6 +1229,9 @@ def build_parser() -> argparse.ArgumentParser:
             "LittlePrinceListen 双协议极简核心对比评估："
             "统一输出 V=250 与 V=50 的 Clean / Pre-Roll Shifted / Net 与零重叠拼接 SpSW。"
         )
+    )
+    parser._negative_number_matcher = re.compile(
+        r"^-\d+(?:\.\d+)?(?:,\s*[+-]?\d+(?:\.\d+)?)*$"
     )
     parser.add_argument("--dataset", default="pallier2025_full")
     parser.add_argument(

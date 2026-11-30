@@ -190,9 +190,11 @@ def set_brain_encoder_trainable(model, trainable: bool) -> None:
 
 
 def loader_group_column(config: Mapping[str, Any]) -> str:
-    """上下文模型使用 recording-local 键防跨记录交互；word 模型使用 sentence_uid。"""
-    if not bool(config["model"].get("use_transformer", False)):
-        return "sentence_uid"
+    """统一使用录音级 ``runtime_context_uid`` 分组，对齐 d'Ascoli (timeline, sequence_id) 语义。
+
+    避免多受试者共享同一 ``sentence_uid`` 时在 Stage-1 词级对比批次中将 58 名被试的
+    同一句聚入单批而造成批内唯一词与对比负样本坍缩；同时严格防止上下文模型跨记录交互。
+    """
     actual = config.get("dataset", {}).get("runtime_context_grouping")
     if actual is not None and actual != RUNTIME_CONTEXT_GROUPING:
         raise ValueError(

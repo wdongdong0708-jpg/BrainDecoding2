@@ -25,9 +25,26 @@ import numpy as np
 import pandas as pd
 
 from braindecoding.config import project_path
-from braindecoding.data.derived_cache import canonical_cache_paths, sha256_file
+from braindecoding.data.derived_cache import (
+    canonical_cache_paths,
+    event_manifest_path,
+    sha256_file,
+    stable_sha256,
+)
 from braindecoding.data.event_table import validate_event_table
-from braindecoding.data.word_window_dataset import parse_bool_value
+from braindecoding.data.pnpl_dataset_adapter import (
+    DEFAULT_PAUSE_GAP_SECONDS,
+    PALLIER_EXTRA_INFO_MIN_MATCH_RATIO,
+    _download_single_http_file,
+    _group_context_indices,
+    _pallier_openneuro_url,
+    align_pallier_words_to_extra_info,
+    load_pallier_extra_info_file,
+)
+from braindecoding.data.word_window_dataset import (
+    DEFAULT_MAX_CONTEXT_WORDS,
+    parse_bool_value,
+)
 
 
 DEFAULT_DASCOLI_RATIOS: dict[str, float] = {
@@ -39,6 +56,7 @@ DEFAULT_DASCOLI_SPLIT_SEED: float = 0.0
 DEFAULT_DERIVED_FILENAME = "events_dascoli_80_10_10.csv"
 _PART_SUFFIX_RE = re.compile(r"-part-\d+$")
 _SUBJECT_SEGMENT_RE = re.compile(r"(?:^|\|)sub-[^|]+(?=\||$)")
+_RUN_NUMBER_RE = re.compile(r"run-(\d+)", re.IGNORECASE)
 
 
 class DascoliDeterministicSplitter:
@@ -247,6 +265,222 @@ def derive_dascoli_sequence_split_table(
     return work, summary
 
 
+def _extract_run_num_from_row(run_value: str, recording_id: str) -> str | None:
+    for raw in (run_value, recording_id):
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        m = _RUN_NUMBER_RE.search(text)
+        if m:
+            return m.group(1).zfill(2)
+        if text.isdigit():
+            return text.zfill(2)
+    return None
+
+
+def ensure_pallier_extra_info_files(
+    extra_info_dir: str | Path,
+    *,
+    runs: Sequence[str] = tuple(f"{idx:02d}" for idx in range(1, 10)),
+    download_if_missing: bool = False,
+) -> dict[str, Path]:
+    """定位（并可选从 OpenNeuro S3 轻量化补拉）Pallier2025 ``extra_info.tsv`` 文件。"""
+    base_dir = Path(extra_info_dir)
+    search_dirs = [base_dir, base_dir / "sourcedata"]
+    resolved: dict[str, Path] = {}
+    for raw_run in runs:
+        run_num = str(raw_run).strip().lower().removeprefix("run-").zfill(2)
+        fname = f"task-listen_run-{run_num}_extra_info.tsv"
+        found = next(
+            (cand / fname for cand in search_dirs if (cand / fname).is_file()),
+            None,
+        )
+        if found is None and download_if_missing:
+            dest = (
+                base_dir / fname
+                if base_dir.name.lower() == "sourcedata"
+                else base_dir / "sourcedata" / fname
+            )
+            url = _pallier_openneuro_url(f"sourcedata/{fname}")
+            if _download_single_http_file(url, dest) and dest.is_file():
+                found = dest
+        if found is not None:
+            resolved[run_num] = found
+    return resolved
+
+
+def repair_pallier_event_table_contexts_with_extra_info(
+    table: pd.DataFrame,
+    extra_info_dir: str | Path,
+    *,
+    min_match_ratio: float = PALLIER_EXTRA_INFO_MIN_MATCH_RATIO,
+    max_context_words: int = DEFAULT_MAX_CONTEXT_WORDS,
+    pause_gap_seconds: float = DEFAULT_PAUSE_GAP_SECONDS,
+    download_if_missing: bool = False,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """基于官方 ``extra_info.tsv`` 的 SequenceMatcher 序列对齐修复事件表 ``上下文编号``。
+
+    对匹配率 ``>= min_match_ratio``（默认 0.95）的每条录音赋予官方 ``sequence_id``
+    （未对齐边界词按最近已对齐邻词继承）；无法对齐的孤立异常录音则施加录音隔离前缀
+    ``unaligned-sub-XX-sent-XXXX``，彻底杜绝与官方 ``sent-XXXX`` 编号碰撞导致并查集串并。
+    """
+    work = table.copy()
+    for col in ("是否可训练", "是否内容词", "是否序列末词"):
+        if col in work.columns:
+            work[col] = work[col].map(lambda v, f=col: parse_bool_value(v, field=f))
+    validate_event_table(work)
+
+    has_run_col = "运行编号" in work.columns
+    has_pos_col = "词性" in work.columns
+    has_content_col = "是否内容词" in work.columns
+
+    observed_runs: set[str] = set()
+    rec_to_run: dict[str, str | None] = {}
+    for rec_id, grp in work.groupby("记录编号", sort=False, dropna=False):
+        run_val = str(grp["运行编号"].iloc[0]) if has_run_col else ""
+        r_num = _extract_run_num_from_row(run_val, str(rec_id))
+        rec_to_run[str(rec_id)] = r_num
+        if r_num is not None:
+            observed_runs.add(r_num)
+
+    extra_files = ensure_pallier_extra_info_files(
+        extra_info_dir,
+        runs=sorted(observed_runs) if observed_runs else tuple(f"{i:02d}" for i in range(1, 10)),
+        download_if_missing=download_if_missing,
+    )
+    if not extra_files:
+        raise FileNotFoundError(
+            f"在 {extra_info_dir} 下未找到任何 Pallier2025 extra_info.tsv 文件"
+            f"（download_if_missing={download_if_missing}）。"
+        )
+
+    extra_dfs: dict[str, pd.DataFrame] = {}
+    extra_hashes: dict[str, str] = {}
+    for run_num, path in sorted(extra_files.items()):
+        df_ex = load_pallier_extra_info_file(path)
+        if df_ex is not None:
+            extra_dfs[run_num] = df_ex
+            extra_hashes[run_num] = sha256_file(path)
+
+    new_contexts = work["上下文编号"].astype(str).to_numpy(dtype=object, copy=True)
+    new_pos = (
+        work["词性"].astype(str).to_numpy(dtype=object, copy=True)
+        if has_pos_col
+        else None
+    )
+    new_content = (
+        work["是否内容词"].astype(bool).to_numpy(dtype=bool, copy=True)
+        if has_content_col
+        else None
+    )
+
+    recordings_total = 0
+    recordings_exact = 0
+    recordings_seq_aligned = 0
+    recordings_unaligned = 0
+    recordings_missing_extra = 0
+    min_aligned_ratio = 1.0
+    unaligned_recordings: list[dict[str, Any]] = []
+
+    for rec_id, grp in work.groupby("记录编号", sort=False, dropna=False):
+        recordings_total += 1
+        rec_str = str(rec_id)
+        run_num = rec_to_run.get(rec_str)
+        if run_num is None or run_num not in extra_dfs:
+            recordings_missing_extra += 1
+            continue
+
+        ordered = grp.sort_values("记录内序号", kind="stable")
+        row_positions = ordered.index.to_numpy(dtype=np.int64)
+        sub_id = str(ordered["受试者"].iloc[0]).strip()
+        norm_words = ordered["标准词"].fillna("").astype(str).str.strip().tolist()
+        onsets = pd.to_numeric(ordered["开始时间"], errors="coerce").to_numpy(dtype=np.float64)
+        ends = pd.to_numeric(ordered["结束时间"], errors="coerce").to_numpy(dtype=np.float64)
+        canonical_material_prefix = f"pallier2025|run-{run_num}"
+
+        alignment = align_pallier_words_to_extra_info(
+            norm_words,
+            extra_dfs[run_num],
+            min_match_ratio=min_match_ratio,
+        )
+        if alignment.get("aligned") and "sequence_ids" in alignment:
+            ratio = float(alignment["match_ratio"])
+            min_aligned_ratio = min(min_aligned_ratio, ratio)
+            if alignment.get("mode") == "exact":
+                recordings_exact += 1
+            else:
+                recordings_seq_aligned += 1
+            suffixes = _group_context_indices(
+                onsets,
+                ends,
+                explicit_sentence_ids=alignment["sequence_ids"],
+                pause_gap_seconds=pause_gap_seconds,
+                max_context_words=max_context_words,
+            )
+            new_contexts[row_positions] = [
+                f"{canonical_material_prefix}|{s}" for s in suffixes
+            ]
+            if new_pos is not None and "pos" in alignment:
+                new_pos[row_positions] = alignment["pos"]
+            if new_content is not None and "content_word" in alignment:
+                new_content[row_positions] = np.asarray(
+                    alignment["content_word"], dtype=bool
+                )
+        else:
+            recordings_unaligned += 1
+            unaligned_recordings.append(
+                {
+                    "recording_id": rec_str,
+                    "subject": sub_id,
+                    "run": f"run-{run_num}",
+                    "match_ratio": round(float(alignment.get("match_ratio", 0.0)), 4),
+                }
+            )
+            suffixes = _group_context_indices(
+                onsets,
+                ends,
+                explicit_sentence_ids=None,
+                pause_gap_seconds=pause_gap_seconds,
+                max_context_words=max_context_words,
+            )
+            new_contexts[row_positions] = [
+                f"{canonical_material_prefix}|unaligned-{sub_id}-{s}" for s in suffixes
+            ]
+
+    changed_rows = int(
+        np.sum(new_contexts != work["上下文编号"].astype(str).to_numpy(dtype=object))
+    )
+    work["上下文编号"] = new_contexts
+    if new_pos is not None:
+        work["词性"] = new_pos
+    if new_content is not None:
+        work["是否内容词"] = new_content
+    validate_event_table(work)
+
+    audit: dict[str, Any] = {
+        "extra_info_dir": str(Path(extra_info_dir)),
+        "min_match_ratio": float(min_match_ratio),
+        "extra_info_runs_loaded": sorted(extra_dfs.keys()),
+        "extra_info_sha256_by_run": extra_hashes,
+        "extra_info_signature": stable_sha256(
+            {
+                "hashes": extra_hashes,
+                "min_match_ratio": float(min_match_ratio),
+                "max_context_words": int(max_context_words),
+            }
+        ),
+        "recordings_total": int(recordings_total),
+        "recordings_exact": int(recordings_exact),
+        "recordings_sequence_aligned": int(recordings_seq_aligned),
+        "recordings_unaligned_fallback": int(recordings_unaligned),
+        "recordings_missing_extra_info": int(recordings_missing_extra),
+        "min_aligned_match_ratio": round(float(min_aligned_ratio), 6),
+        "changed_rows": int(changed_rows),
+        "unaligned_recordings": unaligned_recordings[:20],
+    }
+    return work, audit
+
+
 def derive_dascoli_event_table_file(
     *,
     dataset: str = "pallier2025_full",
@@ -254,9 +488,13 @@ def derive_dascoli_event_table_file(
     output_event_table: str | Path | None = None,
     ratios: Mapping[str, float] | None = None,
     seed: float = DEFAULT_DASCOLI_SPLIT_SEED,
+    extra_info_dir: str | Path | None = None,
+    download_extra_info_if_missing: bool = False,
+    update_source_event_table: bool = False,
+    min_match_ratio: float = PALLIER_EXTRA_INFO_MIN_MATCH_RATIO,
     force: bool = False,
 ) -> dict[str, Any]:
-    """读取源 ``events.csv`` 并在同目录下原子写出 ``events_dascoli_80_10_10.csv`` 及审计摘要。"""
+    """读取源 ``events.csv``（可选先用 ``extra_info.tsv`` 序列对齐修复句编号）并原子写出 ``events_dascoli_80_10_10.csv``。"""
     src_path = (
         project_path(source_event_table)
         if source_event_table is not None
@@ -274,13 +512,59 @@ def derive_dascoli_event_table_file(
     summary_path = out_path.with_suffix(".summary.json")
     src_sha = sha256_file(src_path)
 
+    resolved_extra_dir: Path | None = None
+    expected_extra_sig: str | None = None
+    if extra_info_dir is not None or download_extra_info_if_missing:
+        resolved_extra_dir = (
+            Path(extra_info_dir)
+            if extra_info_dir is not None
+            else (src_path.parent / "extra_info")
+        )
+        extra_files = ensure_pallier_extra_info_files(
+            resolved_extra_dir,
+            download_if_missing=bool(download_extra_info_if_missing),
+        )
+        if extra_files:
+            extra_hashes = {
+                run_num: sha256_file(path) for run_num, path in sorted(extra_files.items())
+            }
+            expected_extra_sig = stable_sha256(
+                {
+                    "hashes": extra_hashes,
+                    "min_match_ratio": float(min_match_ratio),
+                    "max_context_words": int(DEFAULT_MAX_CONTEXT_WORDS),
+                }
+            )
+        else:
+            raise FileNotFoundError(
+                f"指定的 extra_info 目录不含任何 task-listen_run-XX_extra_info.tsv：{resolved_extra_dir}"
+            )
+
     if not force and out_path.is_file() and summary_path.is_file():
         try:
             existing = json.loads(summary_path.read_text(encoding="utf-8"))
+            existing_extra_sig = (
+                existing.get("extra_info_repair", {}).get("extra_info_signature")
+                if isinstance(existing.get("extra_info_repair"), dict)
+                else None
+            )
+            extra_sig_ok = (
+                expected_extra_sig is None or existing_extra_sig == expected_extra_sig
+            )
+            source_update_ok = (
+                not update_source_event_table
+                or bool(existing.get("source_event_table_updated", False))
+                or (
+                    isinstance(existing.get("extra_info_repair"), dict)
+                    and int(existing["extra_info_repair"].get("changed_rows", 1)) == 0
+                )
+            )
             if (
                 existing.get("source_event_table_sha256") == src_sha
                 and existing.get("split_policy") == "dascoli_sequence_hash_80_10_10"
                 and float(existing.get("seed", -1.0)) == float(seed)
+                and extra_sig_ok
+                and source_update_ok
             ):
                 return {
                     "status": "reused",
@@ -293,6 +577,57 @@ def derive_dascoli_event_table_file(
             pass
 
     raw_table = pd.read_csv(src_path, keep_default_na=False)
+    extra_repair_audit: dict[str, Any] | None = None
+    source_updated = False
+    if resolved_extra_dir is not None:
+        raw_table, extra_repair_audit = repair_pallier_event_table_contexts_with_extra_info(
+            raw_table,
+            resolved_extra_dir,
+            min_match_ratio=min_match_ratio,
+            download_if_missing=bool(download_extra_info_if_missing),
+        )
+        if update_source_event_table and int(extra_repair_audit["changed_rows"]) > 0:
+            tmp_src = src_path.with_suffix(".csv.tmp")
+            raw_table.to_csv(tmp_src, index=False, encoding="utf-8", lineterminator="\n")
+            tmp_src.replace(src_path)
+            src_sha = sha256_file(src_path)
+            source_updated = True
+            src_manifest_path = event_manifest_path(src_path)
+            if src_manifest_path.is_file():
+                try:
+                    src_manifest = json.loads(
+                        src_manifest_path.read_text(encoding="utf-8")
+                    )
+                    if isinstance(src_manifest, dict):
+                        src_manifest.pop("manifest_sha256", None)
+                        src_manifest["event_table_sha256"] = src_sha
+                        if isinstance(src_manifest.get("audit"), dict):
+                            src_manifest["audit"]["extra_info_repair"] = {
+                                "extra_info_signature": extra_repair_audit[
+                                    "extra_info_signature"
+                                ],
+                                "changed_rows": int(extra_repair_audit["changed_rows"]),
+                                "recordings_exact": int(
+                                    extra_repair_audit["recordings_exact"]
+                                ),
+                                "recordings_sequence_aligned": int(
+                                    extra_repair_audit["recordings_sequence_aligned"]
+                                ),
+                                "recordings_unaligned_fallback": int(
+                                    extra_repair_audit["recordings_unaligned_fallback"]
+                                ),
+                            }
+                        src_manifest["manifest_sha256"] = stable_sha256(src_manifest)
+                        tmp_manifest = src_manifest_path.with_suffix(".json.tmp")
+                        tmp_manifest.write_text(
+                            json.dumps(src_manifest, ensure_ascii=False, indent=2)
+                            + "\n",
+                            encoding="utf-8",
+                        )
+                        tmp_manifest.replace(src_manifest_path)
+                except Exception:
+                    pass
+
     derived_table, summary = derive_dascoli_sequence_split_table(
         raw_table,
         ratios=ratios,
@@ -303,14 +638,17 @@ def derive_dascoli_event_table_file(
     derived_table.to_csv(tmp_csv, index=False, encoding="utf-8")
     tmp_csv.replace(out_path)
 
-    payload = {
+    payload: dict[str, Any] = {
         "dataset": str(dataset),
         "source_event_table": str(src_path),
         "source_event_table_sha256": src_sha,
+        "source_event_table_updated": bool(source_updated),
         "output_event_table": str(out_path),
         "output_event_table_sha256": sha256_file(out_path),
         **summary,
     }
+    if extra_repair_audit is not None:
+        payload["extra_info_repair"] = extra_repair_audit
     tmp_json = summary_path.with_suffix(".json.tmp")
     tmp_json.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -348,6 +686,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="DeterministicSplitter 随机种子（默认 0.0，与论文官方代码一致）。",
     )
     parser.add_argument(
+        "--extra-info-dir",
+        default=None,
+        help="可选：Pallier2025 extra_info.tsv 所在目录（或其父目录，自动探测 sourcedata/），启用 SequenceMatcher 句编号修复。",
+    )
+    parser.add_argument(
+        "--download-extra-info",
+        action="store_true",
+        help="若本地缺少 task-listen_run-XX_extra_info.tsv，自动从 OpenNeuro ds007523 轻量化补拉（每章 ~150 KB）。",
+    )
+    parser.add_argument(
+        "--update-source-events",
+        action="store_true",
+        help="启用 extra_info 修复时同步原子回写修正后的源 events.csv（让 Protocol A 与 Protocol B 共享精准句边界）。",
+    )
+    parser.add_argument(
+        "--min-match-ratio",
+        type=float,
+        default=PALLIER_EXTRA_INFO_MIN_MATCH_RATIO,
+        help="SequenceMatcher 与 extra_info.tsv 的最小词匹配率阈值（默认 0.95，对齐官方 pallier2023.py）。",
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="强制覆盖重建已有派生事件表。",
@@ -362,14 +721,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         source_event_table=args.source_event_table,
         output_event_table=args.output_event_table,
         seed=float(args.seed),
+        extra_info_dir=args.extra_info_dir,
+        download_extra_info_if_missing=bool(args.download_extra_info),
+        update_source_event_table=bool(args.update_source_events),
+        min_match_ratio=float(args.min_match_ratio),
         force=bool(args.force),
     )
     ratios = report["trainable_ratios_by_split"]
     counts = report["trainable_events_by_split"]
     comps = report["sentence_components_by_split"]
+    repair = report.get("extra_info_repair")
+    repair_line = ""
+    if isinstance(repair, dict):
+        repair_line = (
+            f"  extra_info_repair: exact={repair['recordings_exact']}, "
+            f"seq_aligned={repair['recordings_sequence_aligned']}, "
+            f"unaligned_fallback={repair['recordings_unaligned_fallback']} "
+            f"(min_ratio={repair['min_aligned_match_ratio']:.4f}, "
+            f"changed_rows={repair['changed_rows']}, "
+            f"source_updated={report.get('source_event_table_updated', False)})\n"
+        )
     print(
         f"[d'Ascoli 80/10/10 Split] status={report['status']} | "
         f"output={report['output_event_table']}\n"
+        f"{repair_line}"
         f"  sentences: train={comps['train']} / val={comps['val']} / test={comps['test']} "
         f"(total={report['sentence_components_total']})\n"
         f"  trainable_events: train={counts['train']} ({ratios['train']*100:.1f}%) / "

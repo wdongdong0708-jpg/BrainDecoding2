@@ -375,12 +375,12 @@ def test_validation_query_set_and_frozen_data_assets_do_not_drift():
     assert pallier2025.sha256_file(event_path) == preflight.PALLIER_EVENT_SHA256
 
 
-def test_only_context_model_uses_runtime_sampler_grouping():
+def test_word_and_context_models_both_use_runtime_sampler_grouping():
     _, word = load_experiment("pallier2025/sub01-10/main_word")
     _, warmstart = load_experiment(
         "pallier2025/sub01-10/main_context_warmstart"
     )
-    assert train.loader_group_column(word) == "sentence_uid"
+    assert train.loader_group_column(word) == pallier2025.RUNTIME_CONTEXT_COLUMN
     assert train.loader_group_column(warmstart) == pallier2025.RUNTIME_CONTEXT_COLUMN
     assert warmstart["dataset"]["runtime_context_grouping"] == (
         pallier2025.RUNTIME_CONTEXT_GROUPING

@@ -2349,8 +2349,18 @@ def run_training_workflow(
     ).strip().lower()
     early_stop_target = (
         "full_vocab"
-        if raw_early_stop_metric in {"full_vocab", "full_vocabulary", "full"}
+        if raw_early_stop_metric
+        in {
+            "full_vocab",
+            "full_vocabulary",
+            "full",
+            "full_vocab_word_macro",
+            "word_macro",
+        }
         else "legacy50"
+    )
+    early_stop_display = (
+        "full_vocab[word_macro]" if early_stop_target == "full_vocab" else "legacy50"
     )
     loss_name_desc = str((cfg.get("loss") or {}).get("name", "siglip") or "siglip")
     sched_desc = "step_cosine" if is_step_scheduler else "epoch_cosine"
@@ -2371,7 +2381,7 @@ def run_training_workflow(
         f" DataLoader  : train={len(train_ds):,} rows ({len(train_loader)} batches @ bs={tc['batch_size']}, sampler={sampler_label})"
         f"  |  val={len(val_ds):,} rows (eval_bs={tc.get('eval_batch_size', tc['batch_size'])}, workers={tc.get('num_workers', 0)})\n"
         f" Optimizer   : AdamW (lr={float(tc['learning_rate']):.2e}, {wd_desc}, sched={sched_desc}{ema_desc}, loss={loss_name_desc})"
-        f"  |  epochs={max_epochs} (patience={patience}, early_stop={early_stop_target})\n"
+        f"  |  epochs={max_epochs} (patience={patience}, early_stop={early_stop_display})\n"
         f" Output Dir  : {out}",
         flush=True,
     )
