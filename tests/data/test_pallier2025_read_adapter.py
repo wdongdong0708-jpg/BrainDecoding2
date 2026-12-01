@@ -24,7 +24,10 @@ from braindecoding.data.pnpl_dataset_adapter import (
     _normalize_dataset_name,
     _normalize_token,
     _pallier_openneuro_url,
+    _read_raw_fif_continuous_meg,
+    _read_raw_fif_sti101_triggers,
     _resolve_pallier_subject_run_keys,
+    align_pallier_read_words_to_sti101,
     align_pallier_words_to_extra_info,
     extract_run_word_events,
     load_pallier_extra_info_file,
@@ -159,12 +162,48 @@ def test_pallier2025_read_punctuation_and_extra_info_alignment(tmp_path: Path) -
     assert align_ok["match_ratio"] == pytest.approx(1.0)
     assert align_ok["sequence_ids"] == [0, 0, 0, 0, 0, 1, 1]
 
+    raw_stimuli = [
+        "Lorsque",
+        "j'avais",
+        "six",
+        "ans,",
+        "vécues.",
+        "«",
+        "Ça",
+        "représentait",
+    ]
+    # 模拟真实 ds007524：first_samp=22000 (22s)、+2048 偏移、开场标记 code=1，真实 SOA=267ms（而非 events.tsv 的假 0.7..3.3s）
+    trig_samples = [23132] + [23752 + idx * 267 for idx in range(len(raw_stimuli))]
+    trig_codes = [2049] + [2048 + len(w) for w in raw_stimuli]
     sidecar = {
-        "source_first_samp": 0,
+        "source_first_samp": 22000,
         "source_sampling_rate_hz": 1000.0,
         "output_sampling_rate_hz": 50.0,
         "output_sample_count": 500,
+        "sti101_triggers": {
+            "channel": "STI101",
+            "present": True,
+            "sfreq": 1000.0,
+            "first_samp": 22000,
+            "samples": trig_samples,
+            "codes": [c - 2048 for c in trig_codes],
+            "count": len(trig_samples),
+        },
     }
+    # 缺少 STI101 触发元数据时必须硬拒绝，防止误用 ds007524 静态模板时间轴
+    with pytest.raises(ValueError, match="STI101"):
+        extract_run_word_events(
+            "pallier2025_read",
+            events_path,
+            run_key=("01", "01", "read", "01"),
+            split="train",
+            split_unit="pallier2025_read|run-01",
+            signal_metadata={k: v for k, v in sidecar.items() if k != "sti101_triggers"},
+            signal_relpath="sub-01/sub-01_ses-01_task-read_run-01_meg.npy",
+            corpus_name="littleprince_read",
+            pnpl_dataset=SimpleNamespace(data_path=str(raw_root)),
+        )
+
     frame = extract_run_word_events(
         "pallier2025_read",
         events_path,
@@ -186,10 +225,112 @@ def test_pallier2025_read_punctuation_and_extra_info_alignment(tmp_path: Path) -
         "ça",
         "représentait",
     ]
+    assert frame["开始时间"].iloc[0] == pytest.approx(23.752)
+    assert frame["开始时间"].iloc[1] == pytest.approx(24.019)
     assert frame["是否可训练"].tolist() == [True, True, True, True, True, False, True, True]
     assert frame["上下文编号"].iloc[0] == "pallier2025_read|run-01|sent-0000"
     assert frame["上下文编号"].iloc[6] == "pallier2025_read|run-01|sent-0001"
     assert frame["上下文编号"].iloc[7] == "pallier2025_read|run-01|sent-0001"
+
+
+def test_pallier2025_read_sti101_real_fif_extraction_and_unaligned_guard(
+    tmp_path: Path,
+) -> None:
+    import mne
+
+    sfreq = 1000.0
+    n_samples = 6000
+    rng = np.random.default_rng(7)
+    meg_data = rng.standard_normal((4, n_samples)) * 1e-12
+    # 模拟 bit-11 (2048) 常高基线 + 开场脉冲 (2049) + 12 个词触发脉冲（其中第 10 个词模拟引号长度差异）
+    words = [
+        "Lorsque",
+        "j'avais",
+        "six",
+        "ans,",
+        "j'ai",
+        "vu,",
+        "une",
+        "fois,",
+        "une",
+        'loin..."',
+        "dans",
+        "un",
+    ]
+    stim = np.full((1, n_samples), 2048.0, dtype=np.float64)
+    stim[0, 300:310] = 2049.0  # run start marker (code=1)
+    expected_word_samples: list[int] = []
+    for idx, word in enumerate(words):
+        pos = 800 + idx * 267
+        expected_word_samples.append(pos)
+        code = 11 if word == 'loin..."' else len(word)
+        stim[0, pos : pos + 10] = float(2048 + code)
+
+    info = mne.create_info(
+        ch_names=["MEG0111", "MEG0112", "MEG0121", "MEG0122", "STI101"],
+        sfreq=sfreq,
+        ch_types=["mag", "grad", "mag", "grad", "stim"],
+    )
+    raw = mne.io.RawArray(np.vstack([meg_data, stim]), info, first_samp=1500, verbose="ERROR")
+    fif_path = tmp_path / "sub-02_ses-01_task-read_run-01_meg.fif"
+    raw.save(fif_path, overwrite=True, verbose="ERROR")
+
+    data_meg, meta = _read_raw_fif_continuous_meg(fif_path, include_sti101=True)
+    assert data_meg.shape == (4, n_samples)
+    assert meta["source_first_samp"] == 1500
+    assert "sti101_triggers" in meta
+    trig_only = _read_raw_fif_sti101_triggers(fif_path)
+    assert trig_only["samples"] == meta["sti101_triggers"]["samples"]
+    assert trig_only["codes"] == meta["sti101_triggers"]["codes"]
+    assert trig_only["first_samp"] == 1500
+    assert trig_only["raw_code_max"] == 2048 + 11
+
+    align = align_pallier_read_words_to_sti101(words, trig_only)
+    assert align["aligned"] is True
+    assert align["matched_count"] == 11
+    assert align["total_words"] == 12
+    assert align["matched_mask"][9] is False
+    assert all(align["matched_mask"][i] for i in range(12) if i != 9)
+    assert align["onsets_seconds"][0] == pytest.approx((1500 + expected_word_samples[0]) / sfreq)
+    assert align["onsets_seconds"][11] == pytest.approx((1500 + expected_word_samples[11]) / sfreq)
+    # 未命中词的展示时间戳保持严格单调递增
+    assert np.all(np.diff(align["onsets_seconds"]) > 0.0)
+
+    # 匹配率低于 90% 时必须拒绝整条录音，避免错位训练
+    bad_align = align_pallier_read_words_to_sti101(
+        words,
+        {"samples": [1500, 1800], "codes": [7, 7], "sfreq": 1000.0},
+    )
+    assert bad_align["aligned"] is False
+    assert bad_align["onsets_seconds"] is None
+
+    ev_path = tmp_path / "sub-02_ses-01_task-read_run-01_events.tsv"
+    pd.DataFrame(
+        {
+            "onset": [0.7 + 0.3 * i for i in range(len(words))],
+            "duration": [0.225] * len(words),
+            "trial_type": ["word"] * len(words),
+            "stimulus": words,
+        }
+    ).to_csv(ev_path, sep="\t", index=False)
+    with pytest.warns(RuntimeWarning, match="STI101 触发对齐率不足"):
+        bad_frame = extract_run_word_events(
+            "pallier2025_read",
+            ev_path,
+            run_key=("02", "01", "read", "01"),
+            split="train",
+            split_unit="pallier2025_read|run-01",
+            signal_metadata={
+                "source_first_samp": 1500,
+                "source_sampling_rate_hz": 1000.0,
+                "output_sampling_rate_hz": 50.0,
+                "output_sample_count": 300,
+                "sti101_triggers": {"samples": [1500, 1800], "codes": [7, 7], "sfreq": 1000.0},
+            },
+            signal_relpath="sub-02/sub-02_ses-01_task-read_run-01_meg.npy",
+        )
+    assert not bad_frame["是否可训练"].any()
+    assert all("STI101 触发对齐率不足" in r for r in bad_frame["排除原因"].tolist())
 
 
 def test_pallier2025_read_offline_materialize_and_dascoli_split(
@@ -259,15 +400,33 @@ def test_pallier2025_read_offline_materialize_and_dascoli_split(
                 }
             ).to_csv(ev_tsv, sep="\t", index=False)
 
-    def _fake_read_raw_fif(fif_path: str | Path):
+    def _fake_sti101_for_fif(fif_path: str | Path) -> dict[str, object]:
+        name = Path(fif_path).name
+        run_num = next(rn for rn in words_by_run if f"run-{rn}_" in name)
+        tokens = words_by_run[run_num]
+        # 构造与 events.tsv 模板时间完全不同的真实硬件触发（first_samp=1000 @ 50Hz => 20.0s，SOA=0.26s）
+        samples = [1005] + [1025 + idx * 13 for idx in range(len(tokens))]
+        codes = [1] + [len(t[0]) for t in tokens]
+        return {
+            "channel": "STI101",
+            "present": True,
+            "sfreq": 50.0,
+            "first_samp": 1000,
+            "samples": samples,
+            "codes": codes,
+            "raw_code_max": max(codes),
+            "count": len(samples),
+        }
+
+    def _fake_read_raw_fif(fif_path: str | Path, *, include_sti101: bool = False):
         rng = np.random.default_rng(123)
         data = rng.standard_normal((8, 600)).astype(np.float64)
         ch_names = [f"MEG{i + 1:04d}" for i in range(8)]
-        return data, {
+        meta = {
             "source_h5_path": str(Path(fif_path).resolve()),
             "source_sampling_rate_hz": 50.0,
             "source_sample_count": 600,
-            "source_first_samp": 0,
+            "source_first_samp": 1000,
             "source_highpass_hz": 0.1,
             "source_lowpass_hz": 40.0,
             "channel_count": 8,
@@ -276,6 +435,9 @@ def test_pallier2025_read_offline_materialize_and_dascoli_split(
             "channel_names_sha256": "fake_sha",
             "sensor_xyz": None,
         }
+        if include_sti101:
+            meta["sti101_triggers"] = _fake_sti101_for_fif(fif_path)
+        return data, meta
 
     monkeypatch.setattr(
         "braindecoding.data.pnpl_dataset_adapter._read_raw_fif_continuous_meg",
@@ -296,6 +458,7 @@ def test_pallier2025_read_offline_materialize_and_dascoli_split(
     assert summary["dataset"] == "pallier2025_read"
     assert summary["recording_count"] == 6
     assert summary["cleaned_raw_files"] == 6
+    assert summary["backfilled_sti101_recordings"] == 0
     events_csv = out_root / "events" / "events.csv"
     assert events_csv.is_file()
     df = pd.read_csv(events_csv, keep_default_na=False)
@@ -304,6 +467,56 @@ def test_pallier2025_read_offline_materialize_and_dascoli_split(
     assert "j'avais" in set(df["标准词"].tolist())
     assert "ans" in set(df["标准词"].tolist())
     assert not any(w.endswith((",", ".")) for w in df["标准词"].tolist())
+    # 验证开始时间已采用 STI101 真实触发（1025 / 50.0 = 20.5s），而非 events.tsv 假模板 0.7s
+    assert df["开始时间"].min() == pytest.approx(20.5)
+    assert df["是否可训练"].astype(bool).all()
+
+    # 验证旧版缓存（已有 50Hz .npy 但 sidecar 缺 sti101_triggers）走零重滤快速回补路径
+    sidecars = sorted((out_root / "signals" / "meg_50hz").rglob("*_meg.json"))
+    assert len(sidecars) == 6
+    orig_npy_shas = {}
+    for sc_path in sidecars:
+        payload = json.loads(sc_path.read_text(encoding="utf-8"))
+        assert "sti101_triggers" in payload
+        orig_npy_shas[sc_path.name] = payload["output_sha256"]
+        payload.pop("sti101_triggers")
+        sc_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    for sub in ("01", "02"):
+        meg_dir = raw_root / f"sub-{sub}" / "ses-01" / "meg"
+        for rn in words_by_run:
+            (meg_dir / f"sub-{sub}_ses-01_task-read_run-{rn}_meg.fif").write_bytes(b"FAKE_FIF")
+
+    def _forbid_full_meg_read(*args, **kwargs):
+        raise AssertionError("已有 50Hz .npy 时不应重新加载/滤波 306 路 MEG 数据")
+
+    monkeypatch.setattr(
+        "braindecoding.data.pnpl_dataset_adapter._read_raw_fif_continuous_meg",
+        _forbid_full_meg_read,
+    )
+    monkeypatch.setattr(
+        "braindecoding.data.pnpl_dataset_adapter._read_raw_fif_sti101_triggers",
+        _fake_sti101_for_fif,
+    )
+
+    backfill_summary = materialize_pnpl_dataset(
+        "pallier2025_read",
+        raw_root,
+        out_root,
+        split_policy="simpleb2t",
+        subjects=["sub-01", "sub-02"],
+        runs=["01", "07", "08"],
+        download=False,
+        cleanup_raw=True,
+        show_progress=False,
+    )
+    assert backfill_summary["materialized_recordings"] == 0
+    assert backfill_summary["reused_recordings"] == 6
+    assert backfill_summary["backfilled_sti101_recordings"] == 6
+    assert backfill_summary["cleaned_raw_files"] == 6
+    for sc_path in sidecars:
+        payload = json.loads(sc_path.read_text(encoding="utf-8"))
+        assert "sti101_triggers" in payload
+        assert payload["output_sha256"] == orig_npy_shas[sc_path.name]
 
     found_extra = ensure_pallier_extra_info_files(
         src_dir, runs=("01", "07", "08"), dataset="pallier2025_read"
@@ -377,7 +590,10 @@ def test_pallier2025_read_configs_and_colab_notebook() -> None:
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     by_id = {c["id"]: "".join(c.get("source", [])) for c in nb["cells"]}
     assert "features_pallier2025_read_n10.tar" in by_id["pr-a3-cache-n10"]
+    assert "sti101_triggers" in by_id["pr-a3-cache-n10"]
     assert "features_pallier2025_read_n50.tar" in by_id["pr-a4-cache-n50-resumable"]
+    assert "sti101_triggers" in by_id["pr-a4-cache-n50-resumable"]
+    assert "sti101_triggers" in by_id["pr-b3-unpack-and-split"]
     assert "--no-siamese-debiased" in by_id["pr-b4-train-protocol-b"]
     assert "--no-siamese-debiased" in by_id["pr-b5-train-protocol-a"]
     assert "--dataset pallier2025_read" in by_id["pr-b6-eval-dual-protocol"]

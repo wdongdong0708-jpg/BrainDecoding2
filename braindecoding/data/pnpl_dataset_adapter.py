@@ -55,6 +55,7 @@ from braindecoding.data.word_window_dataset import (
     DerivedMegWordDataset,
     ELIGIBILITY_WINDOW_SECONDS,
     RUNTIME_CONTEXT_COLUMN,
+    SOURCE_SAMPLING_RATE_HZ,
     TARGET_SAMPLING_RATE_HZ,
     VALID_TEMPORAL_SHIFT_MODES,
     WINDOW_SECONDS,
@@ -570,10 +571,71 @@ def _read_h5_continuous_meg(
     return data, meta
 
 
-def _read_raw_fif_continuous_meg(
+PALLIER_READ_STIM_CHANNEL = "STI101"
+PALLIER_READ_MIN_TRIGGER_MATCH_RATIO = 0.90
+
+
+def _extract_sti101_triggers_from_raw(
+    raw: Any,
+    *,
+    stim_channel: str = PALLIER_READ_STIM_CHANNEL,
+) -> dict[str, Any]:
+    """从 Pallier2025 阅读 FIF 的 STI101 通道提取硬件词触发采样点与清理后的词长触发码。"""
+    import mne
+
+    sfreq = float(raw.info["sfreq"])
+    first_samp = int(raw.first_samp)
+    ch_names = list(getattr(raw, "ch_names", ()))
+    if stim_channel not in ch_names:
+        return {
+            "channel": stim_channel,
+            "present": False,
+            "sfreq": sfreq,
+            "first_samp": first_samp,
+            "samples": [],
+            "codes": [],
+            "raw_code_max": 0,
+            "count": 0,
+        }
+    events = mne.find_events(
+        raw,
+        stim_channel=stim_channel,
+        shortest_event=1,
+        verbose="ERROR",
+    )
+    if events is None or len(events) == 0:
+        return {
+            "channel": stim_channel,
+            "present": True,
+            "sfreq": sfreq,
+            "first_samp": first_samp,
+            "samples": [],
+            "codes": [],
+            "raw_code_max": 0,
+            "count": 0,
+        }
+    raw_samples = np.asarray(events[:, 0], dtype=np.int64)
+    raw_codes = np.asarray(events[:, 2], dtype=np.int64)
+    # 兼容 ds007524 部分被试 STI101 bit-11 (2048) 常高偏移（对齐 d'Ascoli pallier2023.py L402）
+    cleaned_codes = np.where(raw_codes > 2048, raw_codes - 2048, raw_codes)
+    return {
+        "channel": stim_channel,
+        "present": True,
+        "sfreq": sfreq,
+        "first_samp": first_samp,
+        "samples": [int(v) for v in raw_samples.tolist()],
+        "codes": [int(v) for v in cleaned_codes.tolist()],
+        "raw_code_max": int(raw_codes.max()),
+        "count": int(raw_samples.size),
+    }
+
+
+def _read_raw_fif_sti101_triggers(
     fif_path: str | Path,
-) -> tuple[np.ndarray, dict[str, Any]]:
-    """直接读取 Pallier2025 原始 BIDS FIF 的全部 MEG 通道（跳过 pnpl 单线程分块 bp+ds 与中间 preproc.fif/H5 落盘）。"""
+    *,
+    stim_channel: str = PALLIER_READ_STIM_CHANNEL,
+) -> dict[str, Any]:
+    """仅懒读原始 FIF 的 STI101 触发通道（不加载 306 路 MEG 数据），用于零重滤快速回补已有缓存。"""
     import mne
 
     fif_p = Path(fif_path)
@@ -587,6 +649,160 @@ def _read_raw_fif_continuous_meg(
             fif_p, preload=False, allow_maxshield=True, verbose="ERROR"
         )
         try:
+            return _extract_sti101_triggers_from_raw(raw, stim_channel=stim_channel)
+        finally:
+            raw.close()
+
+
+def _sidecar_has_sti101_triggers(sidecar: Mapping[str, Any] | None) -> bool:
+    """判断派生信号 sidecar 是否已落盘有效的 STI101 触发结构。"""
+    if not isinstance(sidecar, Mapping):
+        return False
+    trig = sidecar.get("sti101_triggers")
+    if not isinstance(trig, Mapping):
+        return False
+    return isinstance(trig.get("samples"), list) and isinstance(trig.get("codes"), list)
+
+
+def align_pallier_read_words_to_sti101(
+    raw_words: Sequence[str],
+    sti101_triggers: Mapping[str, Any] | None,
+    *,
+    min_match_ratio: float = PALLIER_READ_MIN_TRIGGER_MATCH_RATIO,
+) -> dict[str, Any]:
+    """复现 d'Ascoli PallierRead2023：将 STI101 触发码与展示词长序列对齐并恢复精确 MEG 触发时间。
+
+    OpenNeuro ``ds007524`` 的 ``events.tsv`` ``onset`` 为静态模板时间戳（固定 300 ms 步长），
+    与真实 RSVP 节拍（sub-02..50 约 267–275 ms）及 ``raw.first_samp`` 严重错位；
+    因此必须通过 ``STI101`` 硬件触发码（等于展示词原始长度 ``len(stimulus)``）恢复真实 onset，
+    未精确命中触发的极少数词（如含引号差异）按论文 ``MissedWord`` 契约标记为不可训练。
+    """
+    n_words = len(raw_words)
+    if n_words == 0:
+        return {
+            "aligned": False,
+            "match_ratio": 0.0,
+            "matched_count": 0,
+            "total_words": 0,
+            "matched_mask": [],
+            "onsets_seconds": None,
+        }
+    if not isinstance(sti101_triggers, Mapping):
+        return {
+            "aligned": False,
+            "match_ratio": 0.0,
+            "matched_count": 0,
+            "total_words": n_words,
+            "matched_mask": [False] * n_words,
+            "onsets_seconds": None,
+        }
+    samples = sti101_triggers.get("samples") or []
+    raw_codes = sti101_triggers.get("codes") or []
+    trig_sfreq = float(sti101_triggers.get("sfreq", SOURCE_SAMPLING_RATE_HZ) or SOURCE_SAMPLING_RATE_HZ)
+    if len(samples) == 0 or len(samples) != len(raw_codes) or trig_sfreq <= 0.0:
+        return {
+            "aligned": False,
+            "match_ratio": 0.0,
+            "matched_count": 0,
+            "total_words": n_words,
+            "matched_mask": [False] * n_words,
+            "onsets_seconds": None,
+        }
+
+    cleaned_codes = [
+        int(c) - 2048 if int(c) > 2048 else int(c)
+        for c in raw_codes
+    ]
+    word_lengths = [len(str(w).strip()) for w in raw_words]
+
+    matcher = difflib.SequenceMatcher(None, cleaned_codes, word_lengths, autojunk=False)
+    matched_samples: list[int | None] = [None] * n_words
+    matched_count = 0
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                matched_samples[j1 + offset] = int(samples[i1 + offset])
+            matched_count += i2 - i1
+
+    match_ratio = matched_count / float(max(1, n_words))
+    if matched_count == 0 or match_ratio < float(min_match_ratio):
+        return {
+            "aligned": False,
+            "match_ratio": float(match_ratio),
+            "matched_count": int(matched_count),
+            "total_words": int(n_words),
+            "matched_mask": [False] * n_words,
+            "onsets_seconds": None,
+        }
+
+    matched_positions = [idx for idx, val in enumerate(matched_samples) if val is not None]
+    matched_onsets = [float(matched_samples[idx]) / trig_sfreq for idx in matched_positions]  # type: ignore[arg-type]
+    if len(matched_onsets) >= 2:
+        step_deltas = np.diff(matched_onsets) / np.diff(matched_positions)
+        pos_deltas = step_deltas[step_deltas > 0.0]
+        typical_soa = float(np.median(pos_deltas)) if pos_deltas.size else 0.27
+    else:
+        typical_soa = 0.27
+
+    aligned_onsets = np.empty(n_words, dtype=np.float64)
+    matched_mask = [val is not None for val in matched_samples]
+    first_pos = matched_positions[0]
+    last_pos = matched_positions[-1]
+    cursor = 0
+    n_matched = len(matched_positions)
+    for idx in range(n_words):
+        val = matched_samples[idx]
+        if val is not None:
+            aligned_onsets[idx] = float(val) / trig_sfreq
+            while cursor + 1 < n_matched and matched_positions[cursor] < idx:
+                cursor += 1
+            continue
+        if idx < first_pos:
+            aligned_onsets[idx] = max(0.0, matched_onsets[0] - typical_soa * (first_pos - idx))
+        elif idx > last_pos:
+            aligned_onsets[idx] = matched_onsets[-1] + typical_soa * (idx - last_pos)
+        else:
+            while cursor < n_matched and matched_positions[cursor] < idx:
+                cursor += 1
+            right_i = matched_positions[cursor]
+            left_i = matched_positions[cursor - 1]
+            left_t = float(matched_samples[left_i]) / trig_sfreq  # type: ignore[arg-type]
+            right_t = float(matched_samples[right_i]) / trig_sfreq  # type: ignore[arg-type]
+            frac = float(idx - left_i) / float(max(1, right_i - left_i))
+            aligned_onsets[idx] = left_t + frac * (right_t - left_t)
+
+    return {
+        "aligned": True,
+        "match_ratio": float(match_ratio),
+        "matched_count": int(matched_count),
+        "total_words": int(n_words),
+        "matched_mask": matched_mask,
+        "onsets_seconds": aligned_onsets,
+    }
+
+
+def _read_raw_fif_continuous_meg(
+    fif_path: str | Path,
+    *,
+    include_sti101: bool = False,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """直接读取 Pallier2025 原始 BIDS FIF 的全部 MEG 通道（跳过 pnpl 单线程分块 bp+ds 与中间 preproc.fif/H5 落盘）。"""
+    import mne
+
+    fif_p = Path(fif_path)
+    sti101_triggers: dict[str, Any] | None = None
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=".*Internal Active Shielding.*",
+            category=RuntimeWarning,
+        )
+        raw = mne.io.read_raw_fif(
+            fif_p, preload=False, allow_maxshield=True, verbose="ERROR"
+        )
+        try:
+            if include_sti101:
+                sti101_triggers = _extract_sti101_triggers_from_raw(raw)
             raw.pick(picks="meg", exclude=[])
             raw.load_data(verbose="ERROR")
             data = np.asarray(raw.get_data(), dtype=np.float64)
@@ -605,7 +821,7 @@ def _read_raw_fif_continuous_meg(
     if data.ndim != 2 or data.shape[1] == 0:
         raise ValueError(f"原始 FIF MEG 数据维度无效：{data.shape} ({fif_p})")
     channel_types = _infer_channel_types(channel_names, raw_ch_types)
-    meta = {
+    meta: dict[str, Any] = {
         "source_h5_path": str(fif_p.resolve()),
         "source_sampling_rate_hz": source_sfreq,
         "source_sample_count": int(data.shape[1]),
@@ -618,6 +834,8 @@ def _read_raw_fif_continuous_meg(
         "channel_names_sha256": channel_names_sha256(channel_names),
         "sensor_xyz": None,
     }
+    if sti101_triggers is not None:
+        meta["sti101_triggers"] = sti101_triggers
     return data, meta
 
 
@@ -1288,8 +1506,37 @@ def extract_run_word_events(
             strip_punctuation=strip_punctuation,
         )
     )
+    durations = word_df["_duration"].to_numpy(dtype=np.float64)
     onsets = word_df["_onset"].to_numpy(dtype=np.float64)
-    ends = onsets + word_df["_duration"].to_numpy(dtype=np.float64)
+    ends = onsets + durations
+
+    sti101_unmatched_mask: list[bool] | None = None
+    sti101_run_unaligned_reason: str | None = None
+    if canonical == "pallier2025_read":
+        if not _sidecar_has_sti101_triggers(signal_metadata):
+            raise ValueError(
+                f"{rec_id} 缺少 STI101 硬件触发元数据：OpenNeuro ds007524 的 events.tsv "
+                "为未对齐静态模板时间戳，必须先从原始 FIF 的 STI101 通道提取触发后再生成事件表。"
+            )
+        trig_align = align_pallier_read_words_to_sti101(
+            raw_words.tolist(),
+            signal_metadata["sti101_triggers"],
+        )
+        if trig_align["aligned"] and trig_align["onsets_seconds"] is not None:
+            onsets = np.asarray(trig_align["onsets_seconds"], dtype=np.float64)
+            ends = onsets + durations
+            sti101_unmatched_mask = [not flag for flag in trig_align["matched_mask"]]
+        else:
+            ratio = float(trig_align.get("match_ratio", 0.0))
+            sti101_run_unaligned_reason = (
+                f"STI101 触发对齐率不足({ratio:.1%}<{PALLIER_READ_MIN_TRIGGER_MATCH_RATIO:.0%})"
+            )
+            warnings.warn(
+                f"pallier2025_read 记录 {rec_id} {sti101_run_unaligned_reason}，"
+                "已将该条录音全部事件标记为不可训练以防错位污染。",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     explicit_sents = word_df[sent_col].tolist() if sent_col is not None else None
     pos_values = (
@@ -1347,6 +1594,10 @@ def extract_run_word_events(
         reasons: list[str] = []
         if not norm_words.iloc[idx]:
             reasons.append("词文本为空或规范化后为空")
+        if sti101_run_unaligned_reason is not None:
+            reasons.append(sti101_run_unaligned_reason)
+        elif sti101_unmatched_mask is not None and sti101_unmatched_mask[idx]:
+            reasons.append("STI101 触发未匹配")
         start_sample = recording_onset_to_sample(
             float(onsets[idx]) + float(window_start_offset_seconds),
             source_first_samp=source_first_samp,
@@ -2010,6 +2261,7 @@ def materialize_pnpl_dataset(
     all_run_keys: list[tuple[str, str, str, str]] = []
     reused_count = 0
     materialized_count = 0
+    backfilled_sti101_count = 0
     cleaned_raw_count = 0
     total_words_extracted = 0
 
@@ -2021,8 +2273,9 @@ def materialize_pnpl_dataset(
         prematched_sidecar: dict[str, Any] | None = None,
         prematched_events_path: Path | None = None,
         direct_raw_fif_path: Path | None = None,
+        sti101_backfill_fif_path: Path | None = None,
     ) -> None:
-        nonlocal reused_count, materialized_count, cleaned_raw_count, total_words_extracted
+        nonlocal reused_count, materialized_count, backfilled_sti101_count, cleaned_raw_count, total_words_extracted
 
         all_run_keys.append(run_key)
         subject, session, task, run = run_key
@@ -2042,6 +2295,7 @@ def materialize_pnpl_dataset(
         signal_relpath = output_npy.relative_to(meg_dir).as_posix()
 
         reused_sidecar = prematched_sidecar
+        backfill_fif = sti101_backfill_fif_path
         h5_path: Path | None = None
         if reused_sidecar is None and not force and cleanup_raw:
             # 断点续跑优先校验已有 50 Hz 产物，避免重复下载已清理的临时 H5/FIF
@@ -2070,6 +2324,16 @@ def materialize_pnpl_dataset(
                     filter_high_hz=filter_high_hz,
                 )
 
+        if (
+            canonical == "pallier2025_read"
+            and reused_sidecar is not None
+            and not _sidecar_has_sti101_triggers(reused_sidecar)
+        ):
+            if backfill_fif is None and direct_raw_fif_path is not None:
+                backfill_fif = direct_raw_fif_path
+            if backfill_fif is None:
+                reused_sidecar = None
+
         if prematched_events_path is not None and prematched_events_path.is_file():
             events_tsv_path = prematched_events_path
         else:
@@ -2077,12 +2341,30 @@ def materialize_pnpl_dataset(
             events_tsv_path = _resolve_pnpl_events_path(active_ds, run_key)
 
         if reused_sidecar is not None:
-            sidecar = reused_sidecar
+            sidecar = dict(reused_sidecar)
+            if (
+                canonical == "pallier2025_read"
+                and not _sidecar_has_sti101_triggers(sidecar)
+                and backfill_fif is not None
+            ):
+                sti101_triggers = _read_raw_fif_sti101_triggers(backfill_fif)
+                sidecar["sti101_triggers"] = sti101_triggers
+                if sti101_triggers.get("first_samp") is not None:
+                    sidecar["source_first_samp"] = int(sti101_triggers["first_samp"])
+                _write_json_atomic(sidecar_json, sidecar)
+                backfilled_sti101_count += 1
             reused_count += 1
         else:
             assert h5_path is not None
             if direct_raw_fif_path is not None:
-                raw_array, h5_meta = _read_raw_fif_continuous_meg(direct_raw_fif_path)
+                if canonical == "pallier2025_read":
+                    raw_array, h5_meta = _read_raw_fif_continuous_meg(
+                        direct_raw_fif_path, include_sti101=True
+                    )
+                else:
+                    raw_array, h5_meta = _read_raw_fif_continuous_meg(
+                        direct_raw_fif_path
+                    )
                 first_samp = int(h5_meta["source_first_samp"])
                 time_origin_sfreq = float(h5_meta["source_sampling_rate_hz"])
                 time_origin_src = f"fif_header:{direct_raw_fif_path.name}"
@@ -2148,6 +2430,8 @@ def materialize_pnpl_dataset(
                 "signal_relpath": signal_relpath,
                 "preprocessing": preproc_details,
             }
+            if "sti101_triggers" in h5_meta:
+                sidecar["sti101_triggers"] = h5_meta["sti101_triggers"]
             _write_json_atomic(sidecar_json, sidecar)
             materialized_count += 1
             if direct_raw_fif_path is not None:
@@ -2202,8 +2486,11 @@ def materialize_pnpl_dataset(
                     active_ds, run_key, pnpl_root_path
                 )
                 _cleanup_pnpl_local_hf_cache(pnpl_root_path)
-            elif direct_raw_fif_path is not None:
-                if _safe_unlink_inside_root(direct_raw_fif_path, pnpl_root_path):
+            else:
+                cleanup_target = direct_raw_fif_path or backfill_fif
+                if cleanup_target is not None and _safe_unlink_inside_root(
+                    cleanup_target, pnpl_root_path
+                ):
                     cleaned_raw_count += 1
 
     subject_pbar = (
@@ -2368,6 +2655,7 @@ def materialize_pnpl_dataset(
                         prematched_by_rk: dict[tuple[str, str, str, str], tuple[dict[str, Any], Path]] = {}
                         need_meta_only_rks: list[tuple[str, str, str, str]] = []
                         meta_only_sidecars: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+                        sti101_backfill_sidecars: dict[tuple[str, str, str, str], dict[str, Any]] = {}
                         need_fetch_rks: list[tuple[str, str, str, str]] = []
                         for rk in sub_run_keys:
                             sub_id_rk = _format_subject_id(rk[0])
@@ -2386,7 +2674,14 @@ def materialize_pnpl_dataset(
                                     filter_high_hz=filter_high_hz,
                                 )
                             if fast_sc is not None:
-                                if ev_rk.is_file():
+                                if (
+                                    canonical == "pallier2025_read"
+                                    and not _sidecar_has_sti101_triggers(fast_sc)
+                                ):
+                                    # 已有 50 Hz .npy 但缺少 STI101 触发：仅补拉 FIF 懒读 STI101，跳过 306 路 MEG 滤波重采样
+                                    sti101_backfill_sidecars[rk] = fast_sc
+                                    need_fetch_rks.append(rk)
+                                elif ev_rk.is_file():
                                     prematched_by_rk[rk] = (fast_sc, ev_rk)
                                 else:
                                     # 已有 50 Hz .npy（如解包旧归档或云盘断点恢复），仅补拉轻量 events.tsv / extra_info.tsv，零重下 ~900MB 原始 FIF
@@ -2455,6 +2750,15 @@ def materialize_pnpl_dataset(
                                             fallback_corpus=pallier_corpus,
                                             prematched_sidecar=prematched_by_rk[rk][0],
                                             prematched_events_path=ev_rk,
+                                        )
+                                    elif rk in sti101_backfill_sidecars and raw_fif_rk is not None:
+                                        _materialize_run(
+                                            rk,
+                                            active_ds=None,
+                                            fallback_corpus=pallier_corpus,
+                                            prematched_sidecar=sti101_backfill_sidecars[rk],
+                                            prematched_events_path=ev_rk,
+                                            sti101_backfill_fif_path=raw_fif_rk,
                                         )
                                     else:
                                         _materialize_run(
@@ -2619,6 +2923,7 @@ def materialize_pnpl_dataset(
                 "recording_count": len(all_run_keys),
                 "materialized_recordings": materialized_count,
                 "reused_recordings": reused_count,
+                "backfilled_sti101_recordings": backfilled_sti101_count,
                 "cleaned_raw_files": cleaned_raw_count,
                 "material_mismatches": material_mismatches,
                 "pnpl_standardize_disabled": True,
@@ -2661,6 +2966,7 @@ def materialize_pnpl_dataset(
         "recording_count": len(signal_records),
         "materialized_recordings": materialized_count,
         "reused_recordings": reused_count,
+        "backfilled_sti101_recordings": backfilled_sti101_count,
         "event_count": int(len(full_table)),
         "trainable_event_count": int(full_table["是否可训练"].astype(bool).sum()),
         "split_counts": event_manifest["split_counts"],
