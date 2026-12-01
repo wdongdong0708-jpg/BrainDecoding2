@@ -1299,6 +1299,18 @@ def verify_cache_ready(cfg: dict, *, splits: tuple[str, ...] = ("train", "val"))
                     f"[require-cache] {dataset} 信号缓存未命中（{recording_id}: {signal_path}）。"
                     "请先运行 PNPL 缓存物化或解包缓存归档。"
                 )
+            if dataset == "pallier2025_read":
+                try:
+                    sc_payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                    trig = sc_payload.get("sti101_triggers")
+                    has_sti = isinstance(trig, dict) and isinstance(trig.get("samples"), list) and isinstance(trig.get("codes"), list)
+                except Exception:
+                    has_sti = False
+                if not has_sti:
+                    raise FileNotFoundError(
+                        f"[require-cache] pallier2025_read 信号 sidecar 缺少 STI101 硬件触发元数据（{sidecar_path}）。"
+                        "请先运行 `python -m braindecoding cache --dataset pallier2025_read` 快速回补 STI101 并重建事件表。"
+                    )
             checked_signals.append(str(signal_path))
     else:
         recordings = (
@@ -1776,6 +1788,30 @@ def run_cache_workflow(
             except Exception:
                 existing_event_subjects = set()
         missing_requested_subjects = bool(set(selected_subjects) - existing_event_subjects)
+        missing_sti101_triggers = False
+        if ds_name == "pallier2025_read" and event_path.is_file() and not missing_requested_subjects:
+            meg_root = Path(cfg["cache"]["meg_dir"])
+            for subj_id in selected_subjects:
+                subj_jsons = sorted((meg_root / str(subj_id)).glob("*_meg.json"))
+                if not subj_jsons:
+                    missing_sti101_triggers = True
+                    break
+                for sc_p in subj_jsons:
+                    try:
+                        sc_obj = json.loads(sc_p.read_text(encoding="utf-8"))
+                        trig = sc_obj.get("sti101_triggers")
+                        ok_sti = (
+                            isinstance(trig, dict)
+                            and isinstance(trig.get("samples"), list)
+                            and isinstance(trig.get("codes"), list)
+                        )
+                    except Exception:
+                        ok_sti = False
+                    if not ok_sti:
+                        missing_sti101_triggers = True
+                        break
+                if missing_sti101_triggers:
+                    break
 
         pnpl_materialization = None
         if ds_name == "pallier2025":
@@ -1783,7 +1819,13 @@ def run_cache_workflow(
                 from braindecoding.data.dataset_builder import build_dataset
 
                 build_dataset("pallier2025", events=True, force=force)
-        elif force or not event_path.is_file() or has_pnpl_filter or missing_requested_subjects:
+        elif (
+            force
+            or not event_path.is_file()
+            or has_pnpl_filter
+            or missing_requested_subjects
+            or missing_sti101_triggers
+        ):
             from braindecoding.data.pnpl_dataset_adapter import (
                 materialize_pnpl_dataset,
             )

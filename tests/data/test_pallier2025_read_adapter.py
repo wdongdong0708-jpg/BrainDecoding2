@@ -40,6 +40,8 @@ from braindecoding.training.workflow_runner import (
     DATASETS,
     build_workflow_config,
     canonical_subjects_for_dataset,
+    run_cache_workflow,
+    verify_cache_ready,
 )
 from scripts import cache_archive
 
@@ -537,6 +539,105 @@ def test_pallier2025_read_offline_materialize_and_dascoli_split(
         "train_test": 0,
         "val_test": 0,
     }
+
+
+def test_pallier2025_read_run_cache_workflow_triggers_backfill_when_sti101_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_root_dir = tmp_path / "cache"
+    read_root = cache_root_dir / "pallier2025_read"
+    meg_dir = read_root / "signals" / "meg_50hz" / "sub-01"
+    events_dir = read_root / "events"
+    text_dir = read_root / "text" / "t5_large_layer_0_5"
+    meg_dir.mkdir(parents=True)
+    events_dir.mkdir(parents=True)
+    text_dir.mkdir(parents=True)
+
+    # 写入已有 events.csv、.npy、embeddings.npz，但 sidecar 缺少 sti101_triggers（模拟旧版归档解包）
+    npy_path = meg_dir / "sub-01_ses-01_task-read_run-01_meg.npy"
+    np.save(npy_path, np.zeros((4, 200), dtype=np.float32))
+    sc_path = npy_path.with_suffix(".json")
+    sc_path.write_text(
+        json.dumps({"recording_id": "pallier2025_read|sub-01|run-01"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    events_path = events_dir / "events.csv"
+    pd.DataFrame(
+        {
+            "事件编号": ["e0", "e1"],
+            "受试者": ["sub-01", "sub-01"],
+            "记录编号": ["pallier2025_read|sub-01|run-01"] * 2,
+            "材料编号": ["pallier2025_read|run-01"] * 2,
+            "划分单元": ["pallier2025_read|run-01", "pallier2025_read|run-07"],
+            "记录内序号": [0, 1],
+            "词": ["Lorsque", "six"],
+            "标准词": ["lorsque", "six"],
+            "开始时间": [0.7, 1.0],
+            "结束时间": [0.97, 1.27],
+            "上下文编号": ["pallier2025_read|run-01|sent-0000"] * 2,
+            "数据划分": ["train", "val"],
+            "是否可训练": [True, True],
+            "排除原因": ["", ""],
+            "信号相对路径": ["sub-01/sub-01_ses-01_task-read_run-01_meg.npy"] * 2,
+        }
+    ).to_csv(events_path, index=False)
+
+    monkeypatch.setenv("BRAINDECODING_CACHE_DIR", str(cache_root_dir))
+    monkeypatch.setenv("BRAINDECODING_RESULTS_DIR", str(tmp_path / "results"))
+    cfg, _ = build_workflow_config(
+        "pallier2025_read",
+        config_path="configs/training/pallier2025_read_word_encoder.yaml",
+        subjects=["sub-01"],
+        mode="cache",
+    )
+    from braindecoding.data import text_embeddings as text_data
+
+    emb_path = Path(cfg["cache"]["text_embeddings"])
+    text_data.save_text_embedding_cache(
+        emb_path,
+        ["lorsque", "six"],
+        np.ones((2, 1024), dtype=np.float32),
+        cfg["text_embedding"],
+    )
+
+    # verify_cache_ready 必须因缺少 STI101 硬件触发拒绝直接进入训练
+    with pytest.raises(FileNotFoundError, match="STI101"):
+        verify_cache_ready(cfg, splits=("train", "val"))
+
+    # run_cache_workflow 不可因旧 events.csv 存在而短路，必须调用 materialize_pnpl_dataset(force=False)
+    called: list[dict] = []
+
+    def _fake_materialize(ds_name, raw_root, out_root, **kwargs):
+        called.append({"ds_name": ds_name, "force": kwargs.get("force")})
+        sc_obj = json.loads(sc_path.read_text(encoding="utf-8"))
+        sc_obj["sti101_triggers"] = {
+            "channel": "STI101",
+            "present": True,
+            "sfreq": 1000.0,
+            "first_samp": 0,
+            "samples": [700, 1000],
+            "codes": [7, 3],
+            "count": 2,
+        }
+        sc_path.write_text(json.dumps(sc_obj, ensure_ascii=False), encoding="utf-8")
+        return {"recording_count": 1, "backfilled_sti101_recordings": 1}
+
+    monkeypatch.setattr(
+        "braindecoding.data.pnpl_dataset_adapter.materialize_pnpl_dataset",
+        _fake_materialize,
+    )
+    report = run_cache_workflow(
+        "pallier2025_read",
+        subjects=["sub-01"],
+        pnpl_root=tmp_path / "raw",
+        download=False,
+        cleanup_raw=True,
+        show_progress=False,
+    )
+    assert len(called) == 1
+    assert called[0] == {"ds_name": "pallier2025_read", "force": False}
+    assert report["status"] == "cache_ready"
+    assert report["cache_verification"]["verified_recording_count"] == 1
 
 
 def test_pallier2025_read_configs_and_colab_notebook() -> None:
