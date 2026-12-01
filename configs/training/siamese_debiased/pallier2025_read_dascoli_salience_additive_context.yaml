@@ -1,0 +1,26 @@
+# Pallier2025 阅读法语 MEG（OpenNeuro ds007524，协议 B / B4：对齐 d'Ascoli 3.0s + 80/10/10 划分，冻结 B1 + PlanB V1）
+# 传 `--no-siamese-debiased` 即运行纯 Clean SigLIP 的 B4_V1_NoShift（自动保留冻结 CNN 预提取）。
+# 启动命令：
+#   python -u -m braindecoding train --config configs/training/siamese_debiased/pallier2025_read_dascoli_salience_additive_context.yaml \
+#     --exp-tag proto_b_read_b4_v1_noshift --word-exp-tag proto_b_read_b1_word --no-siamese-debiased --seed 0 --require-cache --resume auto
+extends: ./pallier2025_read_salience_additive_context.yaml
+
+workflow:
+  dataset: pallier2025_read
+  stage: context
+  subject: all
+  precision: bf16-mixed
+  window_seconds: 3.0
+  window_start_offset_seconds: 0.0
+
+dataset:
+  split_policy: dascoli_sequence_hash
+  window_seconds: 3.0
+  window_start_offset_seconds: 0.0
+  baseline_seconds: 0.5
+  clamp: 5.0
+
+cache:
+  event_table: data/cache/derived/pallier2025_read/events/events_dascoli_80_10_10.csv
+  meg_dir: data/cache/derived/pallier2025_read/signals/meg_50hz
+  text_embeddings: data/cache/derived/pallier2025_read/text/t5_large_layer_0_5/embeddings.npz

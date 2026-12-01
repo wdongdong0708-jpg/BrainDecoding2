@@ -1,0 +1,37 @@
+# Pallier2025 阅读法语 MEG（OpenNeuro ds007524，协议 B / B1：对齐 d'Ascoli et al. 2025 原版单窗 BrainModule）
+# 3.0s 窗 + 0.5s 基线 + clamp=5 + 句级哈希 80/10/10 划分 + 官方 defaults.py 超参 (lr=1e-4, bs=128, fp32/TF32, 50ep, patience=10, vocab250)
+# 启动命令：
+#   python -u scripts/derive_dascoli_split.py --dataset pallier2025_read
+#   python -u -m braindecoding train --config configs/training/pallier2025_read_dascoli_word_encoder.yaml \
+#     --exp-tag proto_b_read_b1_word --seed 0 --require-cache --resume auto
+extends: ./pallier2025_read_word_encoder.yaml
+
+workflow:
+  dataset: pallier2025_read
+  stage: word
+  subject: all
+  precision: fp32
+  window_seconds: 3.0
+  window_start_offset_seconds: 0.0
+
+dataset:
+  split_policy: dascoli_sequence_hash
+  window_seconds: 3.0
+  window_start_offset_seconds: 0.0
+  baseline_seconds: 0.5
+  clamp: 5.0
+
+cache:
+  event_table: data/cache/derived/pallier2025_read/events/events_dascoli_80_10_10.csv
+  meg_dir: data/cache/derived/pallier2025_read/signals/meg_50hz
+  text_embeddings: data/cache/derived/pallier2025_read/text/t5_large_layer_0_5/embeddings.npz
+
+training:
+  precision: fp32
+  epochs: 50
+  batch_size: 128
+  eval_batch_size: 512
+  learning_rate: 1.0e-4
+  weight_decay: 0.0
+  patience: 10
+  early_stop_metric: vocab250

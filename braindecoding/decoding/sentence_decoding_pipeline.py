@@ -66,7 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dataset",
-        choices=("pallier2025", "pallier2025_full", "libribrain100", "armeni2022"),
+        choices=("pallier2025", "pallier2025_full", "pallier2025_read", "libribrain100", "armeni2022"),
         default="pallier2025",
         help="目标数据集（默认：pallier2025）",
     )

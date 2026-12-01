@@ -98,6 +98,7 @@ from braindecoding.training.protocol_stage_training import (
 DATASETS: tuple[str, ...] = (
     "pallier2025",
     "pallier2025_full",
+    "pallier2025_read",
     "libribrain100",
     "armeni2022",
 )
@@ -130,6 +131,7 @@ STAGE_DISPLAY_NAMES: dict[str, str] = {
 _FALLBACK_SUBJECTS: dict[str, tuple[str, ...]] = {
     "pallier2025": tuple(pallier2025.SUBJECTS),
     "pallier2025_full": tuple(f"sub-{idx:02d}" for idx in range(1, 59)),
+    "pallier2025_read": tuple(f"sub-{idx:02d}" for idx in range(1, 51)),
     "libribrain100": ("sub-0",),
     "armeni2022": ("sub-001", "sub-002", "sub-003"),
 }
@@ -176,6 +178,8 @@ DEFAULT_STAGE_CONFIGS: dict[tuple[str, str], str] = {
     ("pallier2025_full", "context"): "configs/training/pallier2025_full_context_transformer.yaml",
     ("pallier2025_full", "revision"): "configs/training/pallier2025_full_prefix_revision.yaml",
     ("pallier2025_full", "prefix_revision"): "configs/training/pallier2025_full_prefix_revision.yaml",
+    ("pallier2025_read", "word"): "configs/training/pallier2025_read_word_encoder.yaml",
+    ("pallier2025_read", "context"): "configs/training/siamese_debiased/pallier2025_read_salience_additive_context.yaml",
     ("libribrain100", "word"): "configs/training/libribrain100_word_encoder.yaml",
     ("libribrain100", "context"): "configs/training/libribrain100_context_transformer.yaml",
     ("libribrain100", "revision"): "configs/training/libribrain100_prefix_revision.yaml",
@@ -185,6 +189,7 @@ DEFAULT_STAGE_CONFIGS: dict[tuple[str, str], str] = {
 _PNPL_DEFAULT_RAW_SUBDIRS: dict[str, str] = {
     "libribrain100": "LibriBrain100",
     "pallier2025_full": "LittlePrince_MEG_French_Listen_Pallier2025",
+    "pallier2025_read": "LittlePrince_MEG_French_Read_Pallier2025",
     "armeni2022": "Armeni2022",
 }
 

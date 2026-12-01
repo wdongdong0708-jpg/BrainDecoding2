@@ -68,7 +68,8 @@ from braindecoding.data.word_window_dataset import (
 )
 
 
-SUPPORTED_DATASETS = ("libribrain100", "pallier2025_full", "armeni2022")
+SUPPORTED_DATASETS = ("libribrain100", "pallier2025_full", "pallier2025_read", "armeni2022")
+PALLIER_DATASETS = frozenset({"pallier2025_full", "pallier2025_read"})
 
 FILTER_LOW_HZ = 0.1
 FILTER_HIGH_HZ = 40.0
@@ -188,6 +189,9 @@ def _normalize_dataset_name(dataset_name: str) -> str:
         "pallier2025": "pallier2025_full",
         "pallier2025_full": "pallier2025_full",
         "littleprince": "pallier2025_full",
+        "pallier2025_read": "pallier2025_read",
+        "pallier_read": "pallier2025_read",
+        "littleprince_read": "pallier2025_read",
         "armeni": "armeni2022",
         "armeni2022": "armeni2022",
     }
@@ -203,10 +207,20 @@ def _strip_prefix(value: str, prefix: str) -> str:
     return text[len(prefix) :] if text.startswith(prefix) else text
 
 
-def _normalize_token(value: Any, *, preserve_accents: bool = True) -> str:
+def _normalize_token(
+    value: Any,
+    *,
+    preserve_accents: bool = True,
+    strip_punctuation: bool = False,
+) -> str:
     if pd.isna(value):
         return ""
-    text = str(value).strip().strip('"').strip("'").strip()
+    text = str(value).strip()
+    if strip_punctuation:
+        text = text.replace("\u2019", "'").replace("\u2018", "'").lower()
+        text = "".join(ch for ch in text if ch.isalnum() or ch in {"-", "'"})
+        return text.strip("-'")
+    text = text.strip('"').strip("'").strip()
     if not text:
         return ""
     text = text.lower()
@@ -215,6 +229,14 @@ def _normalize_token(value: Any, *, preserve_accents: bool = True) -> str:
     return "".join(
         ch for ch in text if ch.isalnum() or ch in {"-", "'"}
     )
+
+
+def _pallier_alignment_key(value: Any) -> str:
+    """将法语词转为仅含字母数字的对齐键（保留重音，剥离标点/撇号/连字符），用于匹配 ds007524 extra_info.tsv。"""
+    if pd.isna(value):
+        return ""
+    text = str(value).replace("\u2019", "'").replace("\u2018", "'").lower()
+    return "".join(ch for ch in text if ch.isalnum())
 
 
 def _write_array_atomic(path: Path, array: np.ndarray) -> None:
@@ -399,6 +421,13 @@ def open_pnpl_dataset(
         if preprocessing_config is None and default_preproc == "bp+ds"
         else dict(preprocessing_config or {})
     )
+
+    if canonical_name == "pallier2025_read":
+        raise ValueError(
+            "pallier2025_read（OpenNeuro ds007524）未内置于 pnpl.datasets，"
+            "请直接调用 materialize_pnpl_dataset('pallier2025_read', ...) 或 "
+            "`python -m braindecoding cache --dataset pallier2025_read` 走 OpenNeuro S3 原始 FIF 直通管线。"
+        )
 
     if canonical_name == "pallier2025_full":
         cls = getattr(datasets_mod, "Pallier2025")
@@ -831,6 +860,8 @@ def recording_identifier(dataset_name: str, run_key: tuple[str, str, str, str]) 
     sub = _format_subject_id(subject)
     if canonical == "pallier2025_full":
         return f"pallier2025|{sub}|run-{_strip_prefix(run, 'run-')}"
+    if canonical == "pallier2025_read":
+        return f"pallier2025_read|{sub}|run-{_strip_prefix(run, 'run-')}"
     if canonical == "armeni2022":
         return f"armeni2022|{sub}|ses-{_strip_prefix(session, 'ses-')}|task-{task}"
     return (
@@ -845,7 +876,7 @@ def recording_signal_stem(dataset_name: str, run_key: tuple[str, str, str, str])
     sub = _format_subject_id(subject)
     ses = _strip_prefix(session, "ses-")
     run_tok = _strip_prefix(run, "run-")
-    if canonical == "pallier2025_full":
+    if canonical in PALLIER_DATASETS:
         return f"{sub}_ses-{ses}_task-{task}_run-{run_tok}_meg"
     if canonical == "armeni2022":
         return f"{sub}_ses-{ses}_task-{task}_meg"
@@ -897,9 +928,10 @@ def resolve_split_and_unit(
             f"LibriBrain100 不支持 split_policy={split_policy!r}，可选：simpleb2t, pnpl_official"
         )
 
-    if canonical == "pallier2025_full":
+    if canonical in PALLIER_DATASETS:
         run_num = _strip_prefix(run, "run-").zfill(2)
-        unit = f"pallier2025|run-{run_num}"
+        unit_prefix = "pallier2025_read" if canonical == "pallier2025_read" else "pallier2025"
+        unit = f"{unit_prefix}|run-{run_num}"
         if policy == "simpleb2t":
             if run_num not in PALLIER2025_SIMPLEB2T_SPLIT_BY_RUN:
                 raise ValueError(f"Pallier2025 未知运行编号：run-{run_num}")
@@ -1033,19 +1065,28 @@ def align_pallier_words_to_extra_info(
     extra_df: pd.DataFrame,
     *,
     min_match_ratio: float = PALLIER_EXTRA_INFO_MIN_MATCH_RATIO,
+    ignore_apostrophe_hyphen: bool = False,
 ) -> dict[str, Any]:
     """将单条录音词序列对齐到官方 ``extra_info.tsv``（精确快路径 + SequenceMatcher >=95% 对齐）。
 
     对齐 d'Ascoli et al. (2025) ``pallier2023.py`` 的 ``match_list > 0.95`` 契约：
     对含个别漏词/多词/微差录音仍准确映射至官方 ``sequence_id``，极少数未匹配边界词
     按最近已对齐邻词继承 ``sequence_id``，彻底避免回退 ``pause_gap`` 造成跨被试句编号错位。
+    当 ``ignore_apostrophe_hyphen=True``（用于 ``ds007524`` 阅读任务）时，对齐键自动剥离
+    撇号与连字符（如 ``j'avais`` -> ``javais``）以精确匹配官方 ``task-read_*_extra_info.tsv``。
     """
-    word_list = [str(w) for w in norm_words]
+    if ignore_apostrophe_hyphen:
+        word_list = [_pallier_alignment_key(w) for w in norm_words]
+    else:
+        word_list = [str(w) for w in norm_words]
     n_words = len(word_list)
     if n_words == 0 or extra_df is None or len(extra_df) == 0:
         return {"aligned": False, "mode": "empty", "match_ratio": 0.0}
 
-    if "_norm_word" in extra_df.columns:
+    if ignore_apostrophe_hyphen:
+        raw_col = extra_df["word"] if "word" in extra_df.columns else extra_df["_norm_word"]
+        extra_norm = [_pallier_alignment_key(w) for w in raw_col.tolist()]
+    elif "_norm_word" in extra_df.columns:
         extra_norm = extra_df["_norm_word"].astype(str).tolist()
     else:
         extra_norm = extra_df["word"].map(
@@ -1086,7 +1127,8 @@ def align_pallier_words_to_extra_info(
                 mapped[i1 + offset] = j1 + offset
             matched_count += i2 - i1
 
-    match_ratio = matched_count / float(n_words)
+    non_empty_count = sum(1 for w in word_list if w)
+    match_ratio = matched_count / float(max(1, non_empty_count))
     if matched_count == 0 or match_ratio < float(min_match_ratio):
         return {
             "aligned": False,
@@ -1127,6 +1169,8 @@ def _load_optional_pallier_extra_info(
     pnpl_dataset: Any,
     run: str,
     pnpl_root: Path | None = None,
+    *,
+    task: str = "listen",
 ) -> pd.DataFrame | None:
     data_path = getattr(pnpl_dataset, "data_path", None) or (
         str(pnpl_root) if pnpl_root is not None else None
@@ -1134,7 +1178,8 @@ def _load_optional_pallier_extra_info(
     if not data_path:
         return None
     run_num = _strip_prefix(run, "run-").zfill(2)
-    extra_path = Path(data_path) / "sourcedata" / f"task-listen_run-{run_num}_extra_info.tsv"
+    task_tok = str(task or "listen").strip().lower()
+    extra_path = Path(data_path) / "sourcedata" / f"task-{task_tok}_run-{run_num}_extra_info.tsv"
     return load_pallier_extra_info_file(extra_path)
 
 
@@ -1161,7 +1206,8 @@ def extract_run_word_events(
     rec_id = recording_identifier(canonical, run_key)
 
     df = pd.read_csv(events_path, sep="\t")
-    preserve_accents = canonical == "pallier2025_full"
+    preserve_accents = canonical in PALLIER_DATASETS
+    strip_punctuation = canonical == "pallier2025_read"
 
     if canonical == "libribrain100":
         if "kind" in df.columns:
@@ -1176,7 +1222,7 @@ def extract_run_word_events(
             f"libribrain100|ses-{_strip_prefix(session, 'ses-')}|"
             f"task-{task}|run-{_strip_prefix(run, 'run-')}"
         )
-    elif canonical == "pallier2025_full":
+    elif canonical in PALLIER_DATASETS:
         if "trial_type" in df.columns:
             word_df = df[df["trial_type"].astype(str).str.strip().str.lower().eq("word")].copy()
         else:
@@ -1186,7 +1232,8 @@ def extract_run_word_events(
         duration_col = "duration" if "duration" in word_df.columns else None
         sent_col = "sequence_id" if "sequence_id" in word_df.columns else None
         run_num = _strip_prefix(run, "run-").zfill(2)
-        material_id = f"pallier2025|run-{run_num}"
+        mat_prefix = "pallier2025_read" if canonical == "pallier2025_read" else "pallier2025"
+        material_id = f"{mat_prefix}|run-{run_num}"
     else:  # armeni2022
         if "type" in df.columns:
             type_series = df["type"].astype(str).str.strip().str.lower()
@@ -1235,7 +1282,11 @@ def extract_run_word_events(
 
     raw_words = word_df[word_col].fillna("").astype(str).str.strip()
     norm_words = raw_words.map(
-        lambda w: _normalize_token(w, preserve_accents=preserve_accents)
+        lambda w: _normalize_token(
+            w,
+            preserve_accents=preserve_accents,
+            strip_punctuation=strip_punctuation,
+        )
     )
     onsets = word_df["_onset"].to_numpy(dtype=np.float64)
     ends = onsets + word_df["_duration"].to_numpy(dtype=np.float64)
@@ -1253,11 +1304,16 @@ def extract_run_word_events(
     )
 
     unaligned_extra_fallback = False
-    if canonical == "pallier2025_full" and explicit_sents is None and pnpl_dataset is not None:
-        extra_df = _load_optional_pallier_extra_info(pnpl_dataset, run)
+    if canonical in PALLIER_DATASETS and explicit_sents is None and pnpl_dataset is not None:
+        extra_task = "read" if canonical == "pallier2025_read" else (task or "listen")
+        extra_df = _load_optional_pallier_extra_info(
+            pnpl_dataset, run, task=extra_task
+        )
         if extra_df is not None:
             alignment = align_pallier_words_to_extra_info(
-                norm_words.tolist(), extra_df
+                norm_words.tolist(),
+                extra_df,
+                ignore_apostrophe_hyphen=(canonical == "pallier2025_read"),
             )
             if alignment.get("aligned"):
                 if "sequence_ids" in alignment:
@@ -1619,6 +1675,11 @@ def _resolve_libribrain_streaming_records(
 
 
 PALLIER2025_OPENNEURO_S3_BASE = "https://s3.amazonaws.com/openneuro.org/ds007523"
+PALLIER2025_READ_OPENNEURO_S3_BASE = "https://s3.amazonaws.com/openneuro.org/ds007524"
+_PALLIER_OPENNEURO_S3_BY_DATASET = {
+    "pallier2025_full": PALLIER2025_OPENNEURO_S3_BASE,
+    "pallier2025_read": PALLIER2025_READ_OPENNEURO_S3_BASE,
+}
 
 
 def _pallier_pad2(val: str, prefix: str) -> str:
@@ -1626,10 +1687,16 @@ def _pallier_pad2(val: str, prefix: str) -> str:
     return tok.zfill(2) if tok.isdigit() else tok
 
 
-def _pallier_openneuro_url(rel_path: str) -> str:
+def _pallier_openneuro_url(
+    rel_path: str, *, dataset_name: str = "pallier2025_full"
+) -> str:
+    canonical = _normalize_dataset_name(dataset_name)
+    s3_base = _PALLIER_OPENNEURO_S3_BY_DATASET.get(
+        canonical, PALLIER2025_OPENNEURO_S3_BASE
+    )
     clean = rel_path.lstrip("/")
     encoded = "/".join(quote(seg, safe="") for seg in clean.split("/"))
-    return f"{PALLIER2025_OPENNEURO_S3_BASE}/{encoded}"
+    return f"{s3_base}/{encoded}"
 
 
 def _pallier_local_bids_paths(
@@ -1656,6 +1723,7 @@ def _resolve_pallier_subject_run_keys(
     tasks: Sequence[str] | None,
     include_run_keys: Sequence[tuple[str, str, str, str]] | None,
     exclude_run_keys: Sequence[tuple[str, str, str, str]] | None,
+    default_task: str = "listen",
 ) -> list[tuple[str, str, str, str]]:
     sub = _pallier_pad2(subject_token, "sub-")
     excluded = (
@@ -1685,7 +1753,7 @@ def _resolve_pallier_subject_run_keys(
         return out
 
     ses_list = [_pallier_pad2(s, "ses-") for s in sessions] if sessions else ["01"]
-    task_list = [str(t).strip() for t in tasks] if tasks else ["listen"]
+    task_list = [str(t).strip() for t in tasks] if tasks else [str(default_task).strip() or "listen"]
     run_list = (
         [_pallier_pad2(r, "run-") for r in runs]
         if runs
@@ -1736,8 +1804,9 @@ def _prefetch_pallier_subject_from_openneuro(
     run_keys: Sequence[tuple[str, str, str, str]],
     *,
     include_raw_fif: bool = True,
+    dataset_name: str = "pallier2025_full",
 ) -> None:
-    """并发多连接预拉取 Pallier2025 单被试原始 FIF 与 events.tsv（优先 aria2c -x 8 -s 8 -j 4，回退 4 线程 requests）。"""
+    """并发多连接预拉取 Pallier2025（Listen ds007523 / Read ds007524）单被试原始 FIF 与 events.tsv（优先 aria2c -x 8 -s 8 -j 4，回退 4 线程 requests）。"""
     download_items: list[tuple[str, Path]] = []
     seen_paths: set[Path] = set()
     for rk in run_keys:
@@ -1757,7 +1826,9 @@ def _prefetch_pallier_subject_from_openneuro(
                 continue
             seen_paths.add(local_path)
             local_path.parent.mkdir(parents=True, exist_ok=True)
-            download_items.append((_pallier_openneuro_url(rel_path), local_path))
+            download_items.append(
+                (_pallier_openneuro_url(rel_path, dataset_name=dataset_name), local_path)
+            )
 
     if not download_items:
         return
@@ -1837,6 +1908,8 @@ def _resolve_streaming_subjects(
         return [subjects.strip()]
     if canonical == "pallier2025_full":
         return [f"{idx:02d}" for idx in range(1, 59)]
+    if canonical == "pallier2025_read":
+        return [f"{idx:02d}" for idx in range(1, 51)]
     return ["001", "002", "003"]
 
 
@@ -1909,15 +1982,19 @@ def materialize_pnpl_dataset(
     )
     stream_by_run = bool(libribrain_stream_records)
     stream_by_subject = bool(
-        cleanup_raw
-        and pnpl_dataset is None
-        and canonical in {"pallier2025_full", "armeni2022"}
+        pnpl_dataset is None
+        and (
+            canonical == "pallier2025_read"
+            or (cleanup_raw and canonical in {"pallier2025_full", "armeni2022"})
+        )
     )
-    # Pallier2025 高速直通模式：多连接并发拉原始 FIF -> 多线程整段 MNE 滤波重采样 -> 写 .npy 即删 FIF，
-    # 跳过 pnpl 单连接 requests 下载、单线程 120s 分块 bp+ds 与冗余 preproc.fif/H5 落盘（提速 ~5x 且零刷屏告警）。
+    # Pallier2025（Listen ds007523 / Read ds007524）高速直通模式：
+    # 多连接并发拉原始 FIF -> 多线程整段 MNE 滤波重采样 -> 写 .npy（cleanup_raw 时即删 FIF），
+    # 跳过 pnpl 单连接 requests 下载、单线程 120s 分块 bp+ds 与冗余 preproc.fif/H5 落盘；
+    # 其中 pallier2025_read（ds007524）未内置于 pnpl，始终走直通模式。
     pallier_fast_direct = bool(
         stream_by_subject
-        and canonical == "pallier2025_full"
+        and canonical in PALLIER_DATASETS
         and pnpl_datasets_module is None
         and preprocessing is None
     )
@@ -2266,6 +2343,14 @@ def materialize_pnpl_dataset(
                         )
 
                     if pallier_fast_direct:
+                        pallier_default_task = (
+                            "read" if canonical == "pallier2025_read" else "listen"
+                        )
+                        pallier_corpus = (
+                            "littleprince_read"
+                            if canonical == "pallier2025_read"
+                            else "littleprince_listen"
+                        )
                         sub_run_keys = _resolve_pallier_subject_run_keys(
                             str(batch_subjects[0]),
                             sessions=sessions,
@@ -2273,6 +2358,7 @@ def materialize_pnpl_dataset(
                             tasks=tasks,
                             include_run_keys=batch_include_keys,
                             exclude_run_keys=exclude_run_keys,
+                            default_task=pallier_default_task,
                         )
                         if not sub_run_keys:
                             if subject_pbar is not None:
@@ -2309,11 +2395,17 @@ def materialize_pnpl_dataset(
                             else:
                                 need_fetch_rks.append(rk)
 
+                        prefetch_kwargs: dict[str, Any] = (
+                            {"dataset_name": canonical}
+                            if canonical != "pallier2025_full"
+                            else {}
+                        )
                         if download and need_meta_only_rks:
                             _prefetch_pallier_subject_from_openneuro(
                                 pnpl_root_path,
                                 need_meta_only_rks,
                                 include_raw_fif=False,
+                                **prefetch_kwargs,
                             )
                             for rk in need_meta_only_rks:
                                 _, ev_rk, _ = _pallier_local_bids_paths(pnpl_root_path, rk)
@@ -2327,6 +2419,7 @@ def materialize_pnpl_dataset(
                                 pnpl_root_path,
                                 need_fetch_rks,
                                 include_raw_fif=True,
+                                **prefetch_kwargs,
                             )
 
                         ready_rks: list[tuple[tuple[str, str, str, str], Path | None, Path]] = []
@@ -2359,7 +2452,7 @@ def materialize_pnpl_dataset(
                                         _materialize_run(
                                             rk,
                                             active_ds=None,
-                                            fallback_corpus="littleprince_listen",
+                                            fallback_corpus=pallier_corpus,
                                             prematched_sidecar=prematched_by_rk[rk][0],
                                             prematched_events_path=ev_rk,
                                         )
@@ -2367,7 +2460,7 @@ def materialize_pnpl_dataset(
                                         _materialize_run(
                                             rk,
                                             active_ds=None,
-                                            fallback_corpus="littleprince_listen",
+                                            fallback_corpus=pallier_corpus,
                                             prematched_events_path=ev_rk,
                                             direct_raw_fif_path=raw_fif_rk,
                                         )
@@ -2392,6 +2485,10 @@ def materialize_pnpl_dataset(
                                         refresh=False,
                                     )
                                     subject_pbar.update(1)
+                            continue
+                        if canonical == "pallier2025_read":
+                            if subject_pbar is not None:
+                                subject_pbar.update(1)
                             continue
 
                     opened_locally = pnpl_dataset is None

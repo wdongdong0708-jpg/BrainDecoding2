@@ -27,6 +27,8 @@ MODALITY_TO_DATASET = {
     "pallier": "pallier2025",
     "pallier2025": "pallier2025",
     "pallier2025_full": "pallier2025_full",
+    "pallier2025_read": "pallier2025_read",
+    "littleprince_read": "pallier2025_read",
     "libribrain100": "libribrain100",
     "armeni2022": "armeni2022",
     "all": "all",
@@ -483,7 +485,7 @@ def build_parser() -> argparse.ArgumentParser:
     pack_p.add_argument(
         "--modality",
         default="meg",
-        help="模态或数据集标识（meg / pallier2025 / pallier2025_full / libribrain100 / armeni2022 / all）",
+        help="模态或数据集标识（meg / pallier2025 / pallier2025_full / pallier2025_read / libribrain100 / armeni2022 / all）",
     )
     pack_p.add_argument(
         "--no-progress",
@@ -512,7 +514,7 @@ def build_parser() -> argparse.ArgumentParser:
     unpack_p.add_argument(
         "--modality",
         default="meg",
-        help="模态或数据集标识（meg / pallier2025 / pallier2025_full / libribrain100 / armeni2022 / all）",
+        help="模态或数据集标识（meg / pallier2025 / pallier2025_full / pallier2025_read / libribrain100 / armeni2022 / all）",
     )
     unpack_p.add_argument(
         "--skip-existing",

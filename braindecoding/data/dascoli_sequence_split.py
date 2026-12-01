@@ -283,14 +283,22 @@ def ensure_pallier_extra_info_files(
     *,
     runs: Sequence[str] = tuple(f"{idx:02d}" for idx in range(1, 10)),
     download_if_missing: bool = False,
+    dataset: str = "pallier2025_full",
+    task: str | None = None,
 ) -> dict[str, Path]:
-    """定位（并可选从 OpenNeuro S3 轻量化补拉）Pallier2025 ``extra_info.tsv`` 文件。"""
+    """定位（并可选从 OpenNeuro S3 轻量化补拉）Pallier2025（Listen ds007523 / Read ds007524）``extra_info.tsv`` 文件。"""
     base_dir = Path(extra_info_dir)
     search_dirs = [base_dir, base_dir / "sourcedata"]
+    resolved_ds = str(dataset or "pallier2025_full").strip().lower()
+    resolved_task = (
+        str(task).strip().lower()
+        if task
+        else ("read" if resolved_ds == "pallier2025_read" else "listen")
+    )
     resolved: dict[str, Path] = {}
     for raw_run in runs:
         run_num = str(raw_run).strip().lower().removeprefix("run-").zfill(2)
-        fname = f"task-listen_run-{run_num}_extra_info.tsv"
+        fname = f"task-{resolved_task}_run-{run_num}_extra_info.tsv"
         found = next(
             (cand / fname for cand in search_dirs if (cand / fname).is_file()),
             None,
@@ -301,7 +309,12 @@ def ensure_pallier_extra_info_files(
                 if base_dir.name.lower() == "sourcedata"
                 else base_dir / "sourcedata" / fname
             )
-            url = _pallier_openneuro_url(f"sourcedata/{fname}")
+            url = _pallier_openneuro_url(
+                f"sourcedata/{fname}",
+                dataset_name=(
+                    "pallier2025_read" if resolved_task == "read" else "pallier2025_full"
+                ),
+            )
             if _download_single_http_file(url, dest) and dest.is_file():
                 found = dest
         if found is not None:
@@ -317,6 +330,8 @@ def repair_pallier_event_table_contexts_with_extra_info(
     max_context_words: int = DEFAULT_MAX_CONTEXT_WORDS,
     pause_gap_seconds: float = DEFAULT_PAUSE_GAP_SECONDS,
     download_if_missing: bool = False,
+    dataset: str | None = None,
+    task: str | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """基于官方 ``extra_info.tsv`` 的 SequenceMatcher 序列对齐修复事件表 ``上下文编号``。
 
@@ -334,6 +349,27 @@ def repair_pallier_event_table_contexts_with_extra_info(
     has_pos_col = "词性" in work.columns
     has_content_col = "是否内容词" in work.columns
 
+    inferred_task = str(task or "").strip().lower()
+    if not inferred_task:
+        if str(dataset or "").strip().lower() == "pallier2025_read":
+            inferred_task = "read"
+        elif "任务" in work.columns and len(work) > 0:
+            task_vals = {
+                str(v).strip().lower()
+                for v in work["任务"].dropna().unique().tolist()
+                if str(v).strip()
+            }
+            if task_vals == {"read"}:
+                inferred_task = "read"
+        if not inferred_task and len(work) > 0:
+            first_rec = str(work["记录编号"].iloc[0]).strip().lower()
+            if first_rec.startswith("pallier2025_read|"):
+                inferred_task = "read"
+    resolved_task = inferred_task or "listen"
+    resolved_ds = str(
+        dataset or ("pallier2025_read" if resolved_task == "read" else "pallier2025_full")
+    ).strip().lower()
+
     observed_runs: set[str] = set()
     rec_to_run: dict[str, str | None] = {}
     for rec_id, grp in work.groupby("记录编号", sort=False, dropna=False):
@@ -347,10 +383,12 @@ def repair_pallier_event_table_contexts_with_extra_info(
         extra_info_dir,
         runs=sorted(observed_runs) if observed_runs else tuple(f"{i:02d}" for i in range(1, 10)),
         download_if_missing=download_if_missing,
+        dataset=resolved_ds,
+        task=resolved_task,
     )
     if not extra_files:
         raise FileNotFoundError(
-            f"在 {extra_info_dir} 下未找到任何 Pallier2025 extra_info.tsv 文件"
+            f"在 {extra_info_dir} 下未找到任何 Pallier2025 (task={resolved_task}) extra_info.tsv 文件"
             f"（download_if_missing={download_if_missing}）。"
         )
 
@@ -382,6 +420,8 @@ def repair_pallier_event_table_contexts_with_extra_info(
     min_aligned_ratio = 1.0
     unaligned_recordings: list[dict[str, Any]] = []
 
+    mat_prefix = "pallier2025_read" if resolved_task == "read" else "pallier2025"
+
     for rec_id, grp in work.groupby("记录编号", sort=False, dropna=False):
         recordings_total += 1
         rec_str = str(rec_id)
@@ -396,12 +436,13 @@ def repair_pallier_event_table_contexts_with_extra_info(
         norm_words = ordered["标准词"].fillna("").astype(str).str.strip().tolist()
         onsets = pd.to_numeric(ordered["开始时间"], errors="coerce").to_numpy(dtype=np.float64)
         ends = pd.to_numeric(ordered["结束时间"], errors="coerce").to_numpy(dtype=np.float64)
-        canonical_material_prefix = f"pallier2025|run-{run_num}"
+        canonical_material_prefix = f"{mat_prefix}|run-{run_num}"
 
         alignment = align_pallier_words_to_extra_info(
             norm_words,
             extra_dfs[run_num],
             min_match_ratio=min_match_ratio,
+            ignore_apostrophe_hyphen=(resolved_task == "read"),
         )
         if alignment.get("aligned") and "sequence_ids" in alignment:
             ratio = float(alignment["match_ratio"])
@@ -514,6 +555,7 @@ def derive_dascoli_event_table_file(
 
     resolved_extra_dir: Path | None = None
     expected_extra_sig: str | None = None
+    extra_task = "read" if str(dataset).strip().lower() == "pallier2025_read" else "listen"
     if extra_info_dir is not None or download_extra_info_if_missing:
         resolved_extra_dir = (
             Path(extra_info_dir)
@@ -523,6 +565,8 @@ def derive_dascoli_event_table_file(
         extra_files = ensure_pallier_extra_info_files(
             resolved_extra_dir,
             download_if_missing=bool(download_extra_info_if_missing),
+            dataset=dataset,
+            task=extra_task,
         )
         if extra_files:
             extra_hashes = {
@@ -537,7 +581,7 @@ def derive_dascoli_event_table_file(
             )
         else:
             raise FileNotFoundError(
-                f"指定的 extra_info 目录不含任何 task-listen_run-XX_extra_info.tsv：{resolved_extra_dir}"
+                f"指定的 extra_info 目录不含任何 task-{extra_task}_run-XX_extra_info.tsv：{resolved_extra_dir}"
             )
 
     if not force and out_path.is_file() and summary_path.is_file():
@@ -585,6 +629,8 @@ def derive_dascoli_event_table_file(
             resolved_extra_dir,
             min_match_ratio=min_match_ratio,
             download_if_missing=bool(download_extra_info_if_missing),
+            dataset=dataset,
+            task=extra_task,
         )
         if update_source_event_table and int(extra_repair_audit["changed_rows"]) > 0:
             tmp_src = src_path.with_suffix(".csv.tmp")
@@ -667,7 +713,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dataset",
         default="pallier2025_full",
-        help="数据集名称（默认：pallier2025_full）。",
+        help="数据集名称（默认：pallier2025_full；亦支持 pallier2025_read）。",
     )
     parser.add_argument(
         "--source-event-table",
@@ -693,7 +739,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--download-extra-info",
         action="store_true",
-        help="若本地缺少 task-listen_run-XX_extra_info.tsv，自动从 OpenNeuro ds007523 轻量化补拉（每章 ~150 KB）。",
+        help="若本地缺少 task-{listen|read}_run-XX_extra_info.tsv，自动从 OpenNeuro (ds007523/ds007524) 轻量化补拉（每章 ~150 KB）。",
     )
     parser.add_argument(
         "--update-source-events",

@@ -29,6 +29,7 @@ from braindecoding.protocols import (
 MEG_DATASET_CHOICES: tuple[str, ...] = (
     "pallier2025",
     "pallier2025_full",
+    "pallier2025_read",
     "libribrain100",
     "armeni2022",
 )
@@ -136,7 +137,13 @@ def _task_modules(dataset: str):
     """返回统一 MEG 任务辅助模块（已移除旧 tasks/word_decoding/ 子包）。"""
     from braindecoding.training import meg_word_task
 
-    if dataset in {"pallier2025", "pallier2025_full", "libribrain100", "armeni2022"}:
+    if dataset in {
+        "pallier2025",
+        "pallier2025_full",
+        "pallier2025_read",
+        "libribrain100",
+        "armeni2022",
+    }:
         return meg_word_task, None
     raise ValueError(f"当前 CLI 不支持数据集：{dataset}")
 
@@ -1131,7 +1138,7 @@ def build_parser() -> argparse.ArgumentParser:
     cache_cmd.add_argument(
         "--pnpl-root",
         default=None,
-        help="PNPL 原始数据/H5 根目录（适用于 libribrain100 / pallier2025_full / armeni2022）",
+        help="PNPL / OpenNeuro 原始数据/H5 根目录（适用于 libribrain100 / pallier2025_full / pallier2025_read / armeni2022）",
     )
     cache_cmd.add_argument(
         "--split-policy",

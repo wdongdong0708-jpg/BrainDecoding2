@@ -30,7 +30,13 @@ CORE_LEGACY_COLUMNS = {
 def canonical_cache_paths(dataset: str) -> dict[str, str]:
     """返回 canonical 实验唯一允许使用的 derived 数据位置（纯 MEG 仓库）。"""
     dataset = str(dataset)
-    if dataset in {"pallier2025", "libribrain100", "pallier2025_full", "armeni2022"}:
+    if dataset in {
+        "pallier2025",
+        "libribrain100",
+        "pallier2025_full",
+        "pallier2025_read",
+        "armeni2022",
+    }:
         return {
             "event_table": f"data/cache/derived/{dataset}/events/events.csv",
             "meg_dir": f"data/cache/derived/{dataset}/signals/meg_50hz",

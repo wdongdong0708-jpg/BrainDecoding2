@@ -1,0 +1,38 @@
+# Pallier2025 阅读法语 MEG（OpenNeuro ds007524，协议 A：1.0s 窗 + SimpleB2T 章节划分 run 1-6/7/8-9）
+# 阶段 2.1（PlanB V1）：冻结原版 Stage-1 DilatedConvEncoder + 1 层一元加性 SalienceGatedAdditiveEncoder
+# 严格零调参复刻 Listen 超参（16x32, residual_max_norm=0.65, bs=128, lr=3e-4, wd=0.01, vocab250）；
+# 传 `--no-siamese-debiased` 即运行纯 Clean SigLIP 的 V1_NoShift（自动保留冻结 CNN 预提取）。
+# 启动命令：
+#   python -u -m braindecoding train --config configs/training/siamese_debiased/pallier2025_read_salience_additive_context.yaml \
+#     --exp-tag proto_a_read_v1_noshift --word-exp-tag proto_a_read_r1_word --no-siamese-debiased --seed 0 --require-cache --resume auto
+extends: ./pallier2025_full_salience_additive_context.yaml
+
+workflow:
+  dataset: pallier2025_read
+  stage: context
+  subject: all
+  precision: bf16-mixed
+  window_seconds: 1.0
+  window_start_offset_seconds: 0.0
+
+experiment:
+  dataset: pallier2025_read
+  output_group: unified_rolling_v2
+
+dataset:
+  id: pallier2025_read
+  name: LittlePrince_MEG_French_Read_Pallier2025
+  openneuro_id: ds007524
+  root: ${BRAINDATA_ROOT}/LittlePrince_MEG_French_Read_Pallier2025
+  split_policy: simpleb2t
+  expected_meg_channel_count: 306
+  channel_names_sha256: null
+
+cache:
+  event_table: data/cache/derived/pallier2025_read/events/events.csv
+  meg_dir: data/cache/derived/pallier2025_read/signals/meg_50hz
+  text_embeddings: data/cache/derived/pallier2025_read/text/t5_large_layer_0_5/embeddings.npz
+
+evaluation:
+  default_split: val
+  selection_metric: retrieval_acc10_vocab=pallier2025_read_50_macro
