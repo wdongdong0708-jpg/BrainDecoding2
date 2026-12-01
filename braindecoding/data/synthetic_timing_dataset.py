@@ -793,7 +793,32 @@ class SyntheticTimingDataset(Dataset):
                         dtype=amp_dtype,
                         enabled=use_amp,
                     ):
-                        if need_extra and hasattr(
+                        ctx = getattr(model, "context_transformer", None)
+                        bins_only = bool(
+                            ctx is not None
+                            and getattr(ctx, "bins_only_extra_features", False)
+                        )
+                        if (
+                            bins_only
+                            and (return_raw_h_bins or project_h_bins_fn is not None)
+                            and hasattr(model.brain_encoder, "encode_with_trunk_bins")
+                        ):
+                            bin_steps = int(getattr(ctx, "neighbor_bin_steps", 10))
+                            z_raw_sub, h_bins_sub = (
+                                model.brain_encoder.encode_with_trunk_bins(
+                                    windows,
+                                    subj_dev[sub_start:sub_end],
+                                    bin_steps=bin_steps,
+                                )
+                            )
+                            z_sub = F.normalize(z_raw_sub, dim=-1)
+                            h_pre_sub = None
+                            h_bins_out_sub = (
+                                h_bins_sub
+                                if return_raw_h_bins
+                                else project_h_bins_fn(h_bins_sub)
+                            )
+                        elif need_extra and hasattr(
                             model.brain_encoder, "encode_with_pre_head"
                         ):
                             z_raw_sub, h_pre_sub, h_bins_sub = (

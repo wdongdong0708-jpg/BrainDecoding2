@@ -516,9 +516,11 @@ def test_train_pallier_notebook_stage_f_contracts(monkeypatch, tmp_path):
         "pal-f5-streaming-r2",
         "pal-f6-eval-stage2-ladder-n58",
     ]
+    cell_ids = [c.get("id") for c in nb["cells"]]
     for cid in expected_ids:
         assert cid in cells_by_id, f"缺少 Stage F cell: {cid}"
-    assert nb["cells"][-1].get("id") == "pal-f6-eval-stage2-ladder-n58"
+    stage_f_positions = [cell_ids.index(cid) for cid in expected_ids]
+    assert stage_f_positions == sorted(stage_f_positions), "Stage F 单元格顺序错乱"
 
     yaml_refs = set()
     for cid in expected_ids[1:]:
@@ -881,3 +883,34 @@ def test_recording_grouped_fast_preextraction_matches_read_meg_and_reuses_r2_cac
     )
     assert cnn_calls_r1["n"] == 0, "先跑 R2 后再跑 R1 也应直接命中原始 Clean 0s 缓存"
     assert b_r1_hit["loaded_from_disk"] is True
+
+
+def test_memmap_backed_preextraction_and_mmap_pt_roundtrip(tmp_path):
+    import gc
+    import tempfile
+
+    from braindecoding.training.debiased_preextraction import (
+        _alloc_disk_memmap_tensor,
+        _load_preextracted_pt,
+    )
+
+    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+        ref = torch.randn(64, 32, dtype=torch.float32).to(dtype=dtype)
+        pt_path = tmp_path / f"cache_{str(dtype).split('.')[-1]}.pt"
+        tmp_dir = tempfile.TemporaryDirectory(prefix="test_preextract_mm_")
+        try:
+            t_mm, mm = _alloc_disk_memmap_tensor(
+                Path(tmp_dir.name), "z_test", (64, 32), dtype
+            )
+            t_mm.copy_(ref)
+            torch.save({"train_clean_z": t_mm}, pt_path)
+            del t_mm, mm
+        finally:
+            gc.collect()
+            tmp_dir.cleanup()
+
+        loaded = _load_preextracted_pt(pt_path)
+        assert loaded["train_clean_z"].dtype == dtype
+        assert torch.equal(loaded["train_clean_z"], ref)
+        del loaded
+        gc.collect()

@@ -267,6 +267,7 @@ class DilatedConvEncoder(nn.Module):
         sizes = [branch_channels]
         sizes.extend([hidden_channels] * max(depth - 1, 0))
         sizes.append(int(output_dimension))
+        self.trunk_channels = int(sizes[-2])
         self.blocks = nn.ModuleList()
         self.gates = nn.ModuleList()
         self.residual = []
@@ -323,8 +324,8 @@ class DilatedConvEncoder(nn.Module):
             else None
         )
 
-    def encode_temporal(self, signals, subject_indices=None):
-        """保留时间轴，返回候选条件读取所需的动态特征。"""
+    def encode_temporal_with_trunk(self, signals, subject_indices=None):
+        """同时返回末层投影后时间轴特征 [B, D, T] 与倒数第 2 层卷积干道特征 [B, H_penult, T]。"""
         features = self.channel_merger(signals, subject_indices)
         features = self.initial_projection(features)
         if self.subject_projection is not None:
@@ -339,13 +340,53 @@ class DilatedConvEncoder(nn.Module):
             features = self.subject_projection(features, projection_subject_indices)
         if self.temporal_filter is not None:
             features = self.temporal_filter(features, subject_indices)
-        for block, gate, residual in zip(self.blocks, self.gates, self.residual):
+        trunk_features = features
+        last_index = len(self.blocks) - 1
+        for idx, (block, gate, residual) in enumerate(
+            zip(self.blocks, self.gates, self.residual)
+        ):
+            if idx == last_index:
+                trunk_features = features
             previous = features
             features = block(features)
             if residual:
                 features = features + previous
             features = gate(features)
+        return features, trunk_features
+
+    def encode_temporal(self, signals, subject_indices=None):
+        """保留时间轴，返回候选条件读取所需的动态特征。"""
+        features, _ = self.encode_temporal_with_trunk(signals, subject_indices)
         return features
+
+    def encode_with_trunk_bins(
+        self,
+        signals,
+        subject_indices=None,
+        *,
+        bin_steps: int = 10,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """零重训提取单窗嵌入 z [B, D] 与倒数第 2 层卷积干道按固定帧步长切槽的有序多时域分箱 [B, K*H_penult]。"""
+        temporal, trunk = self.encode_temporal_with_trunk(signals, subject_indices)
+        if self.temporal_attention is None:
+            raise RuntimeError("当前 DilatedConvEncoder 配置未启用固定时间汇聚。")
+        z = self.temporal_attention(temporal)
+        steps = max(1, int(bin_steps))
+        bsz, channels, total_steps = trunk.shape
+        if total_steps >= steps and total_steps % steps == 0:
+            num_bins = total_steps // steps
+            trunk_bins = (
+                trunk.view(bsz, channels, num_bins, steps)
+                .mean(dim=-1)
+                .transpose(1, 2)
+                .reshape(bsz, num_bins * channels)
+            )
+        else:
+            num_bins = max(1, int(round(float(total_steps) / float(steps))))
+            num_bins = min(num_bins, max(1, int(total_steps)))
+            chunks = torch.tensor_split(trunk, num_bins, dim=-1)
+            trunk_bins = torch.cat([c.mean(dim=-1) for c in chunks], dim=-1)
+        return z, trunk_bins
 
     def forward(self, signals, subject_indices=None):
         features = self.encode_temporal(signals, subject_indices)

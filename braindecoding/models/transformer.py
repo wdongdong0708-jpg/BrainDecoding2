@@ -747,12 +747,68 @@ class SalienceGatedAdditiveEncoder(nn.Module):
         self.ema_momentum = float(cfg.get("ema_momentum", 0.02))
         self.causal_attention = bool(cfg.get("causal_attention", False))
 
+        # 可选邻居侧（严格 Δ != 0）多时域分箱 + 超轻量无-LN 词内一元 SwiGLU + 紧凑有符号零汇并联分支
+        # 默认关闭且不注册任何新参数/缓冲区，100% 保持旧 V1 检查点 state_dict 键名与行为向后兼容。
+        self.neighbor_multibin_swiglu = bool(
+            cfg.get("neighbor_multibin_swiglu", False)
+        )
+        self.neighbor_bin_steps = int(cfg.get("neighbor_bin_steps", 10))
+        self.bin_feature_dimension = int(
+            cfg.get(
+                "bin_feature_dimension",
+                800 if self.neighbor_multibin_swiglu else 0,
+            )
+        )
+        self.use_h_bins_pca = bool(self.neighbor_multibin_swiglu)
+        self.h_bins_pca_dim = (
+            int(cfg.get("h_bins_pca_dim", 128))
+            if self.neighbor_multibin_swiglu
+            else 0
+        )
+        self.neighbor_swiglu_heads = int(cfg.get("neighbor_swiglu_heads", 8))
+        self.neighbor_swiglu_head_dimension = int(
+            cfg.get("neighbor_swiglu_head_dimension", 32)
+        )
+        self.neighbor_swiglu_inner_dimension = (
+            self.neighbor_swiglu_heads * self.neighbor_swiglu_head_dimension
+        )
+        self.neighbor_swiglu_hidden_dimension = int(
+            cfg.get("neighbor_swiglu_hidden_dimension", 256)
+        )
+        self.neighbor_swiglu_dropout = float(
+            cfg.get("neighbor_swiglu_dropout", 0.35)
+        )
+        self.neighbor_swiglu_max_relative_distance = int(
+            cfg.get("neighbor_swiglu_max_relative_distance", 8)
+        )
+        self.session_calibration_enabled = False
+
         if self.dimension <= 0 or self.heads <= 0 or self.head_dimension <= 0:
             raise ValueError("SalienceGatedAdditiveEncoder 维度与头数必须为正整数。")
         if self.max_relative_distance <= 0:
             raise ValueError("max_relative_distance 必须为正整数。")
         if self.residual_max_norm <= 0.0:
             raise ValueError("residual_max_norm 必须为正数。")
+        if self.neighbor_multibin_swiglu:
+            if self.neighbor_bin_steps <= 0 or self.bin_feature_dimension <= 0:
+                raise ValueError(
+                    "启用 neighbor_multibin_swiglu 时 neighbor_bin_steps 与 bin_feature_dimension 必须为正整数。"
+                )
+            if self.h_bins_pca_dim <= 0:
+                raise ValueError(
+                    "启用 neighbor_multibin_swiglu 时 h_bins_pca_dim 必须为正整数。"
+                )
+            if self.h_bins_pca_dim > self.bin_feature_dimension:
+                self.h_bins_pca_dim = self.bin_feature_dimension
+            if (
+                self.neighbor_swiglu_heads <= 0
+                or self.neighbor_swiglu_head_dimension <= 0
+                or self.neighbor_swiglu_hidden_dimension <= 0
+                or self.neighbor_swiglu_max_relative_distance <= 0
+            ):
+                raise ValueError(
+                    "neighbor_multibin_swiglu 的头数、隐维与相对距离半径必须为正整数。"
+                )
 
         # 保持与 GroupedTransformerEncoder 对齐的只读属性契约
         self.query_window_radius = None
@@ -763,6 +819,8 @@ class SalienceGatedAdditiveEncoder(nn.Module):
         self.event_time_interaction_bias = None
         self.local_relative_position_bias = None
         self.is_salience_gated_additive = True
+        self.uses_pre_head_features = bool(self.neighbor_multibin_swiglu)
+        self.bins_only_extra_features = bool(self.neighbor_multibin_swiglu)
 
         self.gate_proj = nn.Linear(self.dimension, self.heads, bias=True)
         self.value_proj = nn.Linear(
@@ -802,6 +860,95 @@ class SalienceGatedAdditiveEncoder(nn.Module):
             torch.tensor(False, dtype=torch.bool),
         )
 
+        if self.neighbor_multibin_swiglu:
+            # 1. 仅限邻居 (Δ != 0) 超轻量无-LN 词内一元 SwiGLU（纯吃 128d 各向同性 PCA 分箱）
+            self.neighbor_swiglu_w12 = nn.Linear(
+                self.h_bins_pca_dim,
+                2 * self.neighbor_swiglu_hidden_dimension,
+                bias=False,
+            )
+            self.neighbor_swiglu_drop = nn.Dropout(self.neighbor_swiglu_dropout)
+            self.neighbor_swiglu_w3 = nn.Linear(
+                self.neighbor_swiglu_hidden_dimension,
+                self.neighbor_swiglu_inner_dimension,
+                bias=False,
+            )
+            nn.init.normal_(self.neighbor_swiglu_w3.weight, mean=0.0, std=1e-2)
+            self.neighbor_swiglu_out_proj = nn.Linear(
+                self.neighbor_swiglu_inner_dimension,
+                self.dimension,
+                bias=False,
+            )
+            nn.init.normal_(
+                self.neighbor_swiglu_out_proj.weight, mean=0.0, std=1e-3
+            )
+
+            # 2. 紧凑有符号定分母零汇核（仅 2*R_n 个 Δ != 0 非零偏移 + 单标量零汇，非对称双极初始化）
+            r_nb = self.neighbor_swiglu_max_relative_distance
+            nb_offsets = torch.cat(
+                [
+                    torch.arange(-r_nb, 0, dtype=torch.float32),
+                    torch.arange(1, r_nb + 1, dtype=torch.float32),
+                ],
+                dim=0,
+            )
+            self.neighbor_swiglu_num_offsets = int(nb_offsets.numel())
+            nb_dist_excess = (nb_offsets.abs() - 4.0).clamp(min=0.0)
+            nb_base_decay = -0.25 * nb_dist_excess
+            half_nb_heads = self.neighbor_swiglu_heads // 2
+            nb_pos_init = (
+                nb_base_decay.unsqueeze(0)
+                .expand(self.neighbor_swiglu_heads, -1)
+                .clone()
+            )
+            nb_neg_init = (
+                (nb_base_decay - 1.5)
+                .unsqueeze(0)
+                .expand(self.neighbor_swiglu_heads, -1)
+                .clone()
+            )
+            if half_nb_heads < self.neighbor_swiglu_heads:
+                nb_pos_init[half_nb_heads:] = (nb_base_decay - 1.5).unsqueeze(0)
+                nb_neg_init[half_nb_heads:] = nb_base_decay.unsqueeze(0)
+            self.neighbor_swiglu_pos_logits = nn.Parameter(nb_pos_init)
+            self.neighbor_swiglu_neg_logits = nn.Parameter(nb_neg_init)
+            self.neighbor_swiglu_sink_logits = nn.Parameter(
+                torch.zeros(self.neighbor_swiglu_heads, dtype=torch.float32)
+            )
+
+            # 3. 训练集拟合的各向同性 PCA 缓冲区与邻居分支独立 EMA 缓冲区
+            self.register_buffer(
+                "h_bins_mean",
+                torch.zeros(self.bin_feature_dimension, dtype=torch.float32),
+            )
+            self.register_buffer(
+                "h_bins_pca_proj",
+                torch.zeros(
+                    (self.bin_feature_dimension, self.h_bins_pca_dim),
+                    dtype=torch.float32,
+                ),
+            )
+            self.register_buffer(
+                "h_bins_pca_scale",
+                torch.tensor(1.0, dtype=torch.float32),
+            )
+            self.register_buffer(
+                "h_bins_pca_ready",
+                torch.tensor(False, dtype=torch.bool),
+            )
+            self.register_buffer(
+                "neighbor_swiglu_psi_clean_ema",
+                torch.zeros(
+                    self.neighbor_swiglu_inner_dimension, dtype=torch.float32
+                ),
+            )
+            self.register_buffer(
+                "neighbor_swiglu_psi_clean_ema_ready",
+                torch.tensor(False, dtype=torch.bool),
+            )
+        else:
+            self.neighbor_swiglu_num_offsets = 0
+
     @torch.no_grad()
     def set_clean_input_mean(self, mean_vector: torch.Tensor) -> None:
         """从训练集全量冻结 Stage-1 特征设置精确输入均值与语义锥轴。"""
@@ -814,6 +961,199 @@ class SalienceGatedAdditiveEncoder(nn.Module):
             )
         self.clean_input_mean.copy_(vec)
         self.clean_input_mean_ready.fill_(True)
+
+    @torch.no_grad()
+    def fit_h_bins_pca(
+        self,
+        train_h_bins_raw: torch.Tensor,
+        *,
+        recording_ids=None,
+        subject_indices=None,
+        onset_seconds=None,
+        chunk_size: int = 16384,
+    ) -> None:
+        """严格基于训练集多时域分箱拟合各向同性标量 RMS 匹配的 Top-K PCA 投影基（不做逐维白化防放大尾噪）。"""
+        del recording_ids, subject_indices, onset_seconds
+        if not self.neighbor_multibin_swiglu:
+            return
+        n_rows, b_dim = (
+            int(train_h_bins_raw.shape[0]),
+            int(train_h_bins_raw.shape[1]),
+        )
+        if b_dim != self.bin_feature_dimension:
+            raise ValueError(
+                f"h_bins 维度不匹配：期望 {self.bin_feature_dimension}，收到 {b_dim}"
+            )
+        if n_rows <= 0:
+            raise ValueError("fit_h_bins_pca 收到空训练集 h_bins。")
+
+        buf_dev = self.h_bins_mean.device
+        sum_vec = torch.zeros(b_dim, device=buf_dev, dtype=torch.float64)
+        for s in range(0, n_rows, int(chunk_size)):
+            e = min(s + int(chunk_size), n_rows)
+            sum_vec += (
+                train_h_bins_raw[s:e]
+                .to(device=buf_dev, dtype=torch.float64)
+                .sum(dim=0)
+            )
+        mean_f32 = (sum_vec / float(n_rows)).to(dtype=torch.float32)
+
+        cov = torch.zeros((b_dim, b_dim), device=buf_dev, dtype=torch.float64)
+        mean_f64 = mean_f32.to(dtype=torch.float64)
+        for s in range(0, n_rows, int(chunk_size)):
+            e = min(s + int(chunk_size), n_rows)
+            xc = (
+                train_h_bins_raw[s:e].to(device=buf_dev, dtype=torch.float64)
+                - mean_f64.unsqueeze(0)
+            )
+            cov += xc.t() @ xc
+        cov /= max(float(n_rows), 1.0)
+        cov = 0.5 * (cov + cov.t())
+        eigvals, eigvecs = torch.linalg.eigh(cov)
+        top_k = self.h_bins_pca_dim
+        top_vals = eigvals[-top_k:].flip(0).clamp(min=0.0)
+        top_vecs = eigvecs[:, -top_k:].flip(1).contiguous()
+        max_idx = top_vecs.abs().argmax(dim=0)
+        signs = torch.where(
+            top_vecs[max_idx, torch.arange(top_k, device=buf_dev)] < 0.0,
+            -torch.ones(top_k, device=buf_dev, dtype=torch.float64),
+            torch.ones(top_k, device=buf_dev, dtype=torch.float64),
+        )
+        top_vecs = top_vecs * signs.unsqueeze(0)
+        rms_scale = float(torch.sqrt(top_vals.mean().clamp(min=1e-8)).item())
+
+        self.h_bins_mean.copy_(mean_f32)
+        self.h_bins_pca_proj.copy_(top_vecs.to(dtype=torch.float32))
+        self.h_bins_pca_scale.fill_(max(rms_scale, 1e-4))
+        self.h_bins_pca_ready.fill_(True)
+
+    @torch.no_grad()
+    def project_h_bins(self, h_bins: torch.Tensor) -> torch.Tensor:
+        """将原始干道多时域分箱 [N, B_dim] 线性投影至零均值各向同性 RMS 匹配的 Top-K PCA 空间 [N, K]。"""
+        if not self.neighbor_multibin_swiglu:
+            raise RuntimeError("当前 V1 编码器未启用 neighbor_multibin_swiglu。")
+        if int(h_bins.shape[-1]) != self.bin_feature_dimension:
+            raise ValueError(
+                f"project_h_bins 维度不匹配：期望 {self.bin_feature_dimension}，收到 {int(h_bins.shape[-1])}"
+            )
+        if not bool(self.h_bins_pca_ready.item()):
+            return h_bins.new_zeros((int(h_bins.shape[0]), self.h_bins_pca_dim))
+        dev = h_bins.device
+        mean_b = self.h_bins_mean.to(device=dev, dtype=torch.float32)
+        proj_b = self.h_bins_pca_proj.to(device=dev, dtype=torch.float32)
+        scale_b = float(self.h_bins_pca_scale.item())
+        projected = (h_bins.float() - mean_b.unsqueeze(0)) @ proj_b
+        return (projected / max(scale_b, 1e-4)).to(dtype=h_bins.dtype)
+
+    @torch.no_grad()
+    def calibrate_stage1_features(
+        self,
+        z_raw: torch.Tensor,
+        h_pre_raw: torch.Tensor | None = None,
+        h_bins_proj_raw: torch.Tensor | None = None,
+        *,
+        recording_ids=None,
+        subject_indices=None,
+        onset_seconds=None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """对齐 Stage-1 预提取契约：分块安全归一化 z_raw（兼容 CPU fp16 memmap）并透传邻居多时域 PCA 特征。"""
+        del h_pre_raw, recording_ids, subject_indices, onset_seconds
+        n_rows = int(z_raw.shape[0])
+        if n_rows > 65536 and z_raw.device.type == "cpu":
+            z_norm = torch.empty(
+                z_raw.shape, dtype=z_raw.dtype, device=z_raw.device
+            )
+            for s_i in range(0, n_rows, 65536):
+                e_i = min(s_i + 65536, n_rows)
+                z_norm[s_i:e_i].copy_(
+                    F.normalize(z_raw[s_i:e_i].float(), dim=-1).to(
+                        dtype=z_raw.dtype
+                    )
+                )
+        else:
+            z_norm = F.normalize(z_raw.float(), dim=-1).to(dtype=z_raw.dtype)
+        if not self.neighbor_multibin_swiglu:
+            return z_norm, None
+        return z_norm, h_bins_proj_raw
+
+    def _compute_neighbor_signed_weight_table(self) -> torch.Tensor:
+        """计算邻居并联分支的紧凑有符号定分母零汇权重表 [H_n, 2*R_n]（仅 Δ != 0，33 项定分母）。"""
+        n_off = self.neighbor_swiglu_num_offsets
+        cat_logits = torch.cat(
+            [
+                self.neighbor_swiglu_pos_logits.float(),
+                self.neighbor_swiglu_neg_logits.float(),
+                self.neighbor_swiglu_sink_logits.float().unsqueeze(-1),
+            ],
+            dim=-1,
+        )
+        probs = torch.softmax(cat_logits, dim=-1)
+        return probs[..., :n_off] - probs[..., n_off : 2 * n_off]
+
+    def _rel_to_neighbor_kernel_index(
+        self, rel: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """将相对词位偏移 rel 映射到严格跳过 Δ=0 的紧致索引表与合法掩码。"""
+        r_nb = self.neighbor_swiglu_max_relative_distance
+        in_range = (rel >= -r_nb) & (rel <= r_nb) & (rel != 0)
+        rel_clamped = rel.clamp(-r_nb, r_nb)
+        rel_idx = torch.where(
+            rel_clamped > 0,
+            rel_clamped + (r_nb - 1),
+            (rel_clamped + r_nb).clamp(0, self.neighbor_swiglu_num_offsets - 1),
+        )
+        return rel_idx, in_range
+
+    def _center_psi_loso_with_ema(
+        self,
+        psi_padded: torch.Tensor,
+        mask_f32: torch.Tensor,
+        *,
+        eff_branches: int,
+        g_per_branch: int,
+        max_len: int,
+        ema_buf: torch.Tensor,
+        ema_ready_buf: torch.Tensor,
+        work_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """句外（Leave-Own-Sentence-Out）均值中心化与推理期持久 EMA 统计更新。"""
+        inner_dim = int(psi_padded.shape[-1])
+        bsz = int(psi_padded.shape[0])
+        if self.training:
+            psi_br = psi_padded.float().view(
+                eff_branches, g_per_branch, max_len, inner_dim
+            )
+            msk_br = mask_f32.view(eff_branches, g_per_branch, max_len, 1)
+            grp_sum = (psi_br * msk_br).sum(dim=2)
+            grp_cnt = msk_br.sum(dim=2)
+            br_sum = grp_sum.sum(dim=1, keepdim=True)
+            br_cnt = grp_cnt.sum(dim=1, keepdim=True)
+
+            with torch.no_grad():
+                clean_cnt = float(br_cnt[0, 0, 0].item())
+                if clean_cnt > 0.0:
+                    clean_batch_mean = br_sum[0, 0] / clean_cnt
+                    if not bool(ema_ready_buf.item()):
+                        ema_buf.copy_(clean_batch_mean)
+                        ema_ready_buf.fill_(True)
+                    else:
+                        ema_buf.lerp_(
+                            clean_batch_mean, float(self.ema_momentum)
+                        )
+
+            other_cnt = br_cnt - grp_cnt
+            fallback_mean = ema_buf.view(1, 1, inner_dim)
+            loso_mean = torch.where(
+                other_cnt > 0.5,
+                (br_sum - grp_sum) / other_cnt.clamp(min=1.0),
+                fallback_mean.expand_as(grp_sum),
+            )
+            return (
+                (psi_br - loso_mean.unsqueeze(2)) * msk_br
+            ).reshape(bsz, max_len, inner_dim).to(dtype=work_dtype)
+        return (
+            (psi_padded.float() - ema_buf.view(1, 1, -1)) * mask_f32
+        ).to(dtype=work_dtype)
 
     def _cone_preserving_readout(
         self,
@@ -845,6 +1185,7 @@ class SalienceGatedAdditiveEncoder(nn.Module):
         padded: torch.Tensor,
         mask: torch.Tensor,
         *,
+        self_padded: torch.Tensor | None = None,
         causal_override: bool | None = None,
         target_col_idx: torch.Tensor | None = None,
         target_group_idx: torch.Tensor | None = None,
@@ -852,7 +1193,7 @@ class SalienceGatedAdditiveEncoder(nn.Module):
         synchronize_dropout_rng: bool = True,
         shared_dropout_fn=None,
     ) -> torch.Tensor:
-        """在 [B_tot, L, D] 填充张量上执行零循环词内显著性门控加性聚合。"""
+        """在 [B_tot, L, D] 填充张量上执行零循环词内显著性门控加性聚合（及可选 Δ!=0 多时域 SwiGLU 并联分支）。"""
         bsz, max_len, dim = padded.shape
         work_dtype = (
             torch.get_autocast_dtype("cuda")
@@ -927,43 +1268,16 @@ class SalienceGatedAdditiveEncoder(nn.Module):
         psi_padded = psi_padded.view(bsz, max_len, self.inner_dimension)
 
         # 3. 句外（Leave-Own-Sentence-Out）均值中心化与推理期 EMA 统计更新
-        if self.training:
-            psi_br = psi_padded.float().view(
-                eff_branches, g_per_branch, max_len, self.inner_dimension
-            )
-            msk_br = mask_f32.view(eff_branches, g_per_branch, max_len, 1)
-            grp_sum = (psi_br * msk_br).sum(dim=2)  # [B_br, G, D_in]
-            grp_cnt = msk_br.sum(dim=2)  # [B_br, G, 1]
-            br_sum = grp_sum.sum(dim=1, keepdim=True)  # [B_br, 1, D_in]
-            br_cnt = grp_cnt.sum(dim=1, keepdim=True)  # [B_br, 1, 1]
-
-            with torch.no_grad():
-                clean_cnt = float(br_cnt[0, 0, 0].item())
-                if clean_cnt > 0.0:
-                    clean_batch_mean = br_sum[0, 0] / clean_cnt
-                    if not bool(self.psi_clean_ema_ready.item()):
-                        self.psi_clean_ema.copy_(clean_batch_mean)
-                        self.psi_clean_ema_ready.fill_(True)
-                    else:
-                        self.psi_clean_ema.lerp_(
-                            clean_batch_mean, float(self.ema_momentum)
-                        )
-
-            other_cnt = br_cnt - grp_cnt
-            fallback_mean = self.psi_clean_ema.view(1, 1, self.inner_dimension)
-            loso_mean = torch.where(
-                other_cnt > 0.5,
-                (br_sum - grp_sum) / other_cnt.clamp(min=1.0),
-                fallback_mean.expand_as(grp_sum),
-            )
-            psi_centered = (
-                (psi_br - loso_mean.unsqueeze(2)) * msk_br
-            ).reshape(bsz, max_len, self.inner_dimension).to(dtype=work_dtype)
-        else:
-            psi_centered = (
-                (psi_padded.float() - self.psi_clean_ema.view(1, 1, -1))
-                * mask_f32
-            ).to(dtype=work_dtype)
+        psi_centered = self._center_psi_loso_with_ema(
+            psi_padded,
+            mask_f32,
+            eff_branches=eff_branches,
+            g_per_branch=g_per_branch,
+            max_len=max_len,
+            ema_buf=self.psi_clean_ema,
+            ema_ready_buf=self.psi_clean_ema_ready,
+            work_dtype=work_dtype,
+        )
 
         if shared_dropout_fn is not None:
             psi_centered = shared_dropout_fn(
@@ -974,6 +1288,77 @@ class SalienceGatedAdditiveEncoder(nn.Module):
             )
         else:
             psi_centered = self.dropout(psi_centered)
+
+        # 3b. 可选邻居侧（严格 Δ != 0）多时域分箱 PCA + 超轻量无-LN 词内一元 SwiGLU 并联支路
+        psi_nb_centered: torch.Tensor | None = None
+        w_nb_table: torch.Tensor | None = None
+        if self.neighbor_multibin_swiglu and self_padded is not None:
+            d_bins = int(self_padded.shape[-1])
+            bins_f32 = self_padded.float()
+            if eff_branches > 1 and self.training:
+                with torch.no_grad():
+                    br_b = bins_f32.view(eff_branches, g_per_branch, max_len, d_bins)
+                    br_msk = mask_f32.view(eff_branches, g_per_branch, max_len, 1)
+                    br_cnt = br_msk.sum(dim=(1, 2)).clamp(min=1.0)
+                    br_b_means = (br_b * br_msk).sum(dim=(1, 2)) / br_cnt
+                    # Clean 分支 0 保持零均值（已由训练集 h_bins_mean 居中），仅消除错位分支均值偏移
+                    br_b_means[0].zero_()
+                    b_mu_per_row = (
+                        br_b_means[:, None, None, :]
+                        .expand(eff_branches, g_per_branch, 1, d_bins)
+                        .reshape(bsz, 1, d_bins)
+                    )
+                bins_c = ((bins_f32 - b_mu_per_row) * mask_f32).to(dtype=work_dtype)
+            else:
+                bins_c = (bins_f32 * mask_f32).to(dtype=work_dtype)
+            bins_valid = bins_c.reshape(bsz * max_len, d_bins).index_select(
+                0, valid_flat_idx
+            )
+            u_gate, u_val = self.neighbor_swiglu_w12(bins_valid).chunk(2, dim=-1)
+            h_nb = F.silu(u_gate) * u_val
+            if (
+                shared_dropout_fn is not None
+                and eff_branches > 1
+                and n_valid % eff_branches == 0
+            ):
+                h_nb = shared_dropout_fn(
+                    h_nb.view(eff_branches, n_valid // eff_branches, -1),
+                    self.neighbor_swiglu_drop,
+                    num_branches=eff_branches,
+                    synchronize_dropout_rng=synchronize_dropout_rng,
+                ).reshape(n_valid, -1)
+            else:
+                h_nb = self.neighbor_swiglu_drop(h_nb)
+            psi_nb_valid = self.neighbor_swiglu_w3(h_nb)
+            psi_nb_padded = zc_valid.new_zeros(
+                (bsz * max_len, self.neighbor_swiglu_inner_dimension)
+            )
+            psi_nb_padded.index_copy_(0, valid_flat_idx, psi_nb_valid)
+            psi_nb_padded = psi_nb_padded.view(
+                bsz, max_len, self.neighbor_swiglu_inner_dimension
+            )
+            psi_nb_centered = self._center_psi_loso_with_ema(
+                psi_nb_padded,
+                mask_f32,
+                eff_branches=eff_branches,
+                g_per_branch=g_per_branch,
+                max_len=max_len,
+                ema_buf=self.neighbor_swiglu_psi_clean_ema,
+                ema_ready_buf=self.neighbor_swiglu_psi_clean_ema_ready,
+                work_dtype=work_dtype,
+            )
+            if shared_dropout_fn is not None:
+                psi_nb_centered = shared_dropout_fn(
+                    psi_nb_centered,
+                    self.dropout,
+                    num_branches=eff_branches,
+                    synchronize_dropout_rng=synchronize_dropout_rng,
+                )
+            else:
+                psi_nb_centered = self.dropout(psi_nb_centered)
+            w_nb_table = self._compute_neighbor_signed_weight_table().to(
+                dtype=work_dtype
+            )
 
         # 4. 有向相对词位注意力线性汇聚（零跨词 QK 内积）
         r_max = self.max_relative_distance
@@ -1003,6 +1388,27 @@ class SalienceGatedAdditiveEncoder(nn.Module):
                 int(win_idx.shape[0]), self.inner_dimension
             )
             g_raw = self.out_proj(ctx_q)
+            if psi_nb_centered is not None and w_nb_table is not None:
+                nb_rel_idx_q, nb_in_range_q = self._rel_to_neighbor_kernel_index(
+                    rel_q
+                )
+                nb_key_valid_q = key_valid_q & nb_in_range_q.unsqueeze(1)
+                attn_nb_q = (
+                    w_nb_table[:, nb_rel_idx_q].permute(1, 0, 2)
+                    * nb_key_valid_q.to(dtype=work_dtype)
+                )
+                psi_nb_q = psi_nb_centered[win_idx].view(
+                    int(win_idx.shape[0]),
+                    max_len,
+                    self.neighbor_swiglu_heads,
+                    self.neighbor_swiglu_head_dimension,
+                )
+                ctx_nb_q = torch.einsum(
+                    "qhl,qlhd->qhd", attn_nb_q, psi_nb_q
+                ).reshape(
+                    int(win_idx.shape[0]), self.neighbor_swiglu_inner_dimension
+                )
+                g_raw = g_raw + self.neighbor_swiglu_out_proj(ctx_nb_q)
             z_base = padded[win_idx, target_col_idx]
             u0_q = (
                 self.clean_input_mean.unsqueeze(0)
@@ -1033,6 +1439,24 @@ class SalienceGatedAdditiveEncoder(nn.Module):
             bsz, max_len, self.inner_dimension
         )
         g_raw_full = self.out_proj(ctx_full)
+        if psi_nb_centered is not None and w_nb_table is not None:
+            nb_rel_idx_full, nb_in_range_full = self._rel_to_neighbor_kernel_index(
+                rel_full
+            )
+            nb_key_valid = key_valid & nb_in_range_full[None, None, :, :]
+            attn_nb_full = w_nb_table[:, nb_rel_idx_full].unsqueeze(
+                0
+            ) * nb_key_valid.to(dtype=work_dtype)
+            psi_nb_heads = psi_nb_centered.view(
+                bsz,
+                max_len,
+                self.neighbor_swiglu_heads,
+                self.neighbor_swiglu_head_dimension,
+            )
+            ctx_nb_full = torch.einsum(
+                "bhij,bjhd->bihd", attn_nb_full, psi_nb_heads
+            ).reshape(bsz, max_len, self.neighbor_swiglu_inner_dimension)
+            g_raw_full = g_raw_full + self.neighbor_swiglu_out_proj(ctx_nb_full)
         y_full = self._cone_preserving_readout(padded, g_raw_full, mu_per_row)
         return y_full * mask.unsqueeze(-1).to(dtype=y_full.dtype)
 
@@ -1042,7 +1466,9 @@ class SalienceGatedAdditiveEncoder(nn.Module):
         group_indices: torch.Tensor,
         event_times: torch.Tensor | None = None,
         causal_override: bool | None = None,
+        self_features: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        del event_times
         if group_indices is None:
             raise ValueError("group_indices is required by the context transformer.")
         group_values = group_indices.detach().cpu().tolist()
@@ -1051,6 +1477,13 @@ class SalienceGatedAdditiveEncoder(nn.Module):
             groups.setdefault(int(group), []).append(row_index)
         max_length = max((len(g) for g in groups.values()), default=1)
         padded = features.new_zeros((len(groups), max_length, features.shape[-1]))
+        self_padded = (
+            self_features.new_zeros(
+                (len(groups), max_length, self_features.shape[-1])
+            )
+            if self_features is not None
+            else None
+        )
         mask = torch.zeros(
             (len(groups), max_length), device=features.device, dtype=torch.bool
         )
@@ -1061,11 +1494,16 @@ class SalienceGatedAdditiveEncoder(nn.Module):
             )
             g_len = len(indices)
             padded[group_index, :g_len] = features.index_select(0, idx_t)
+            if self_padded is not None and self_features is not None:
+                self_padded[group_index, :g_len] = self_features.index_select(
+                    0, idx_t
+                )
             mask[group_index, :g_len] = True
             ordered_indices.append(idx_t)
         encoded = self.forward_padded(
             padded,
             mask,
+            self_padded=self_padded,
             causal_override=causal_override,
             num_branches=1,
             synchronize_dropout_rng=False,

@@ -375,6 +375,25 @@ class BrainEmbeddingModel(nn.Module):
                 transformer_cfg["bin_feature_dimension"] = int(
                     getattr(self.brain_encoder, "bin_feature_dimension")
                 )
+        elif (
+            transformer_arch
+            in {
+                "salience_gated_additive",
+                "unary_gated_additive",
+                "wiener_ag2",
+            }
+            and bool(transformer_cfg.get("neighbor_multibin_swiglu", False))
+            and "bin_feature_dimension" not in transformer_cfg
+        ):
+            if hasattr(self.brain_encoder, "bin_feature_dimension"):
+                transformer_cfg["bin_feature_dimension"] = int(
+                    getattr(self.brain_encoder, "bin_feature_dimension")
+                )
+            elif hasattr(self.brain_encoder, "trunk_channels"):
+                n_bins_default = int(transformer_cfg.get("neighbor_num_bins", 5))
+                transformer_cfg["bin_feature_dimension"] = int(
+                    getattr(self.brain_encoder, "trunk_channels")
+                ) * max(1, n_bins_default)
         self.context_transformer = (
             build_context_encoder(output_dimension, transformer_cfg)
             if self.use_transformer
@@ -567,27 +586,40 @@ class BrainEmbeddingModel(nn.Module):
         need_bins = bool(
             need_pre and getattr(ctx, "use_h_bins_pca", False)
         )
+        bins_only = bool(
+            need_pre and getattr(ctx, "bins_only_extra_features", False)
+        )
         if not need_pre:
             z_norm = F.normalize(
                 self.brain_encoder(signals, subject_indices), dim=-1
             )
             return z_norm, None, None
+        if bins_only and hasattr(self.brain_encoder, "encode_with_trunk_bins"):
+            bin_steps = int(getattr(ctx, "neighbor_bin_steps", 10))
+            z_raw, h_bins = self.brain_encoder.encode_with_trunk_bins(
+                signals, subject_indices, bin_steps=bin_steps
+            )
+            z_norm = F.normalize(z_raw, dim=-1)
+            if return_raw_h_bins:
+                return z_norm, None, h_bins
+            return z_norm, None, ctx.project_h_bins(h_bins)
         if hasattr(self.brain_encoder, "encode_with_pre_head"):
             z_raw, h_pre, h_bins = self.brain_encoder.encode_with_pre_head(
                 signals, subject_indices
             )
             z_norm = F.normalize(z_raw, dim=-1)
+            out_pre = None if bins_only else h_pre
             if not need_bins:
-                return z_norm, h_pre, None
+                return z_norm, out_pre, None
             if return_raw_h_bins:
-                return z_norm, h_pre, h_bins
-            return z_norm, h_pre, ctx.project_h_bins(h_bins)
+                return z_norm, out_pre, h_bins
+            return z_norm, out_pre, ctx.project_h_bins(h_bins)
         z_norm = F.normalize(
             self.brain_encoder(signals, subject_indices), dim=-1
         )
         if need_bins:
             raise RuntimeError(
-                "当前上下文编码器启用了 use_h_bins_pca=True，但 Stage-1 brain_encoder 不支持 encode_with_pre_head。"
+                "当前上下文编码器启用了 use_h_bins_pca=True，但 Stage-1 brain_encoder 不支持 encode_with_pre_head 或 encode_with_trunk_bins。"
             )
         return z_norm, z_norm, None
 
@@ -596,9 +628,13 @@ class BrainEmbeddingModel(nn.Module):
         h_pre: torch.Tensor | None,
         h_bins_proj: torch.Tensor | None,
     ) -> torch.Tensor | None:
-        if not self.uses_pre_head_features or h_pre is None:
+        if not self.uses_pre_head_features:
             return None
         ctx = self.context_transformer
+        if ctx is not None and getattr(ctx, "bins_only_extra_features", False):
+            return h_bins_proj
+        if h_pre is None:
+            return None
         if ctx is not None and getattr(ctx, "use_h_bins_pca", False):
             if h_bins_proj is None:
                 h_bins_proj = h_pre.new_zeros(

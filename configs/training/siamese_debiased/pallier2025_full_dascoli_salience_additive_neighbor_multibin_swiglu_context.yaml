@@ -1,0 +1,45 @@
+# Pallier2025 全量法语 MEG（协议 B：对齐 d'Ascoli 3.0s 窗 + 80/10/10 句级哈希划分）
+# V1_NoShift 单变量消融：保持原版 V1 主支路 100% 不动，仅在 Δ!=0 邻居侧并联
+# 冻结 DilatedConvEncoder blocks[0..3] 200ms/槽（K=15 -> 2400d）+ 训练集各向同性 Top-128 PCA
+# + 超轻量无-LN 词内 SwiGLU（hidden=256, 8x32=256d, ~0.39M）+ 紧凑有符号零汇核（R=8, 33 项定分母）
+# 启动命令：
+#   python -u -m braindecoding train \
+#     --config configs/training/siamese_debiased/pallier2025_full_dascoli_salience_additive_neighbor_multibin_swiglu_context.yaml \
+#     --exp-tag proto_b_v1_noshift_nb_multibin_swiglu --word-exp-tag proto_b_dascoli_b1_word --seed 0 --require-cache --resume auto
+extends: ./pallier2025_full_dascoli_salience_additive_context.yaml
+
+model:
+  transformer:
+    architecture: salience_gated_additive
+    heads: 16
+    head_dimension: 32
+    max_relative_distance: 24
+    residual_max_norm: 0.65
+    attention_dropout: 0.1
+    neighbor_multibin_swiglu: true
+    neighbor_bin_steps: 10
+    bin_feature_dimension: 2400
+    h_bins_pca_dim: 128
+    neighbor_swiglu_heads: 8
+    neighbor_swiglu_head_dimension: 32
+    neighbor_swiglu_hidden_dimension: 256
+    neighbor_swiglu_dropout: 0.35
+    neighbor_swiglu_max_relative_distance: 8
+
+training:
+  epochs: 30
+  batch_size: 128
+  eval_batch_size: 1024
+  learning_rate: 3.0e-4
+  weight_decay: 0.01
+  neighbor_swiglu_weight_decay: 0.04
+  decoupled_weight_decay: true
+  patience: 6
+  early_stop_metric: vocab250
+  early_stop_min_epoch: 3
+  freeze_brain_encoder_epochs: 30
+
+siamese_debiased:
+  enabled: false
+  preextract_frozen_cnn: true
+  cache_preextracted_to_disk: true

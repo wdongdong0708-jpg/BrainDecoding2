@@ -419,6 +419,107 @@ def _aggregate_shifted_metrics(
     return shifted_agg
 
 
+def _score_single_vocab_bank(
+    predictions: torch.Tensor | np.ndarray,
+    words: Sequence[str],
+    eval_mask: np.ndarray,
+    cand_words: Sequence[str],
+    cand_bank: np.ndarray,
+    *,
+    device: torch.device,
+    subject_ids: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    mask = np.asarray(eval_mask, dtype=bool)
+    preds_sub = (
+        predictions[mask]
+        if isinstance(predictions, np.ndarray)
+        else predictions[torch.as_tensor(mask, dtype=torch.bool)]
+    )
+    words_sub = [str(w) for w, keep in zip(words, mask) if keep]
+    subjs_sub = (
+        [str(s) for s, keep in zip(subject_ids, mask) if keep]
+        if subject_ids is not None
+        else None
+    )
+    scored = score_embeddings_against_bank(
+        preds_sub,
+        words_sub,
+        cand_bank,
+        cand_words,
+        device=device,
+        top_k=10,
+    )
+    summary = _summarize_retrieval_slice(
+        scored["ranks"], words_sub, scored["covered"]
+    )
+    summary["actual_vocab_size"] = int(len(cand_words))
+    if subjs_sub is not None:
+        summary["per_subject"] = _summarize_per_subject_retrieval(
+            scored["ranks"], words_sub, scored["covered"], subjs_sub
+        )
+    return summary
+
+
+def _aggregate_full_vocab_shifted_metrics(
+    clean_fv: Mapping[str, Any],
+    shifted_fv_by_offset: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """聚合全词表多错位负对照均值与 Net 净增益（micro/macro Top-10 与 MedR）。"""
+    if not shifted_fv_by_offset:
+        return {}
+    sh_mic10 = [float(e["micro_top10"]) for e in shifted_fv_by_offset.values()]
+    sh_mac10 = [float(e["macro_top10"]) for e in shifted_fv_by_offset.values()]
+    sh_medr = [float(e["median_rank"]) for e in shifted_fv_by_offset.values()]
+    mean_sh_mic10 = float(np.mean(sh_mic10))
+    mean_sh_mac10 = float(np.mean(sh_mac10))
+    mean_sh_medr = float(np.mean(sh_medr))
+    out: dict[str, Any] = {
+        "shifted_micro_top10_mean": mean_sh_mic10,
+        "shifted_micro_top10_std": float(np.std(sh_mic10)),
+        "net_micro_top10": float(clean_fv["micro_top10"]) - mean_sh_mic10,
+        "shifted_macro_top10_mean": mean_sh_mac10,
+        "shifted_macro_top10_std": float(np.std(sh_mac10)),
+        "net_macro_top10": float(clean_fv["macro_top10"]) - mean_sh_mac10,
+        "shifted_median_rank_mean": mean_sh_medr,
+    }
+    clean_ps = clean_fv.get("per_subject")
+    if isinstance(clean_ps, Mapping) and clean_ps.get("by_subject"):
+        by_subj_out: dict[str, dict[str, float]] = {}
+        net_mic_vals: list[float] = []
+        for subj in sorted(clean_ps["by_subject"]):
+            c_mic = float(clean_ps["by_subject"][subj]["micro_top10"])
+            off_vals = [
+                float(e["per_subject"]["by_subject"][subj]["micro_top10"])
+                for e in shifted_fv_by_offset.values()
+                if isinstance(e.get("per_subject"), Mapping)
+                and subj in e["per_subject"].get("by_subject", {})
+            ]
+            if not off_vals:
+                continue
+            sh_mic_s = float(np.mean(off_vals))
+            net_mic_s = c_mic - sh_mic_s
+            by_subj_out[subj] = {
+                "shifted_micro_top10_mean": sh_mic_s,
+                "net_micro_top10": net_mic_s,
+            }
+            if np.isfinite(net_mic_s):
+                net_mic_vals.append(net_mic_s)
+        net_arr = np.asarray(net_mic_vals, dtype=np.float64)
+        out["per_subject"] = {
+            "subject_count": int(len(net_arr)),
+            "net_micro_top10_mean": (
+                float(np.mean(net_arr)) if len(net_arr) else float("nan")
+            ),
+            "net_micro_top10_sem": (
+                float(np.std(net_arr, ddof=1) / np.sqrt(len(net_arr)))
+                if len(net_arr) >= 2
+                else 0.0
+            ),
+            "by_subject": by_subj_out,
+        }
+    return out
+
+
 def _score_vocab_banks(
     predictions: torch.Tensor | np.ndarray,
     words: Sequence[str],
@@ -515,6 +616,7 @@ def run_dascoli_comparison_evaluation(
     skip_shifted: bool = False,
     skip_spliced: bool = False,
     include_test_freq_vocab_audit: bool = True,
+    include_full_vocab: bool = False,
     max_eval_rows: int | None = None,
     require_cache: bool = True,
     show_progress: bool = False,
@@ -597,6 +699,29 @@ def run_dascoli_comparison_evaluation(
             "source": "train_split_frequency_desc_word_asc",
             "chance_top10": round(min(10.0, float(len(cand_words))) / max(1, len(cand_words)), 6),
             "chance_top1": round(1.0 / max(1, len(cand_words)), 6),
+        }
+
+    # 可选全训练词表（严格仅来自 train 划分，零测试集 OOV 泄漏），用于防止闭集 V50/V250 饱和掩盖长尾收益
+    full_vocab_tuple: tuple[list[str], np.ndarray] | None = None
+    full_vocab_meta: dict[str, Any] | None = None
+    if include_full_vocab and unique_train_count > 0:
+        fv_words = list(
+            build_frequency_vocabulary(train_words, size=int(unique_train_count))
+        )
+        fv_bank = np.stack(
+            [
+                np.asarray(base_eval_ds.embedding_map[w], dtype=np.float32)
+                for w in fv_words
+            ]
+        )
+        full_vocab_tuple = (fv_words, fv_bank)
+        full_vocab_meta = {
+            "vocab_size": int(len(fv_words)),
+            "source": "train_split_full_vocabulary_no_test_leakage",
+            "chance_top10": round(
+                min(10.0, float(len(fv_words))) / max(1, len(fv_words)), 6
+            ),
+            "chance_top1": round(1.0 / max(1, len(fv_words)), 6),
         }
 
     # 严格隔离的辅助审计词表（仅用于对齐 d'Ascoli callbacks.py test-freq 词表口径差，严禁混入主表）
@@ -839,6 +964,7 @@ def run_dascoli_comparison_evaluation(
 
             shifted_by_offset: dict[str, dict[str, Any]] = {}
             audit_shifted_by_offset: dict[str, dict[str, Any]] = {}
+            fv_shifted_by_offset: dict[str, dict[str, Any]] = {}
             preroll_modes: set[str] = set()
             for s_sec, sh_enc, preroll_mode in shifted_encoded_list:
                 preroll_modes.add(preroll_mode)
@@ -867,6 +993,16 @@ def run_dascoli_comparison_evaluation(
                         device=device,
                         subject_ids=sh_subjs,
                     )
+                if full_vocab_tuple is not None:
+                    fv_shifted_by_offset[offset_key] = _score_single_vocab_bank(
+                        sh_preds,
+                        sh_enc["words"],
+                        sh_mask,
+                        full_vocab_tuple[0],
+                        full_vocab_tuple[1],
+                        device=device,
+                        subject_ids=sh_subjs,
+                    )
 
             shifted_agg = _aggregate_shifted_metrics(
                 clean_metrics, shifted_by_offset, vocab_keys
@@ -874,6 +1010,7 @@ def run_dascoli_comparison_evaluation(
 
             spliced_metrics: dict[str, Any] | None = None
             audit_spliced_metrics: dict[str, Any] | None = None
+            fv_spliced_metrics: dict[str, Any] | None = None
             if spliced_encoded is not None and bundle["spliced_bundle"] is not None:
                 sp_ds, _, sp_audit = bundle["spliced_bundle"]
                 sp_views = dict(
@@ -903,6 +1040,36 @@ def run_dascoli_comparison_evaluation(
                         device=device,
                         subject_ids=spliced_subject_labels,
                     )
+                if full_vocab_tuple is not None:
+                    fv_spliced_metrics = _score_single_vocab_bank(
+                        sp_preds,
+                        spliced_encoded["words"],
+                        strict_mask,
+                        full_vocab_tuple[0],
+                        full_vocab_tuple[1],
+                        device=device,
+                        subject_ids=spliced_subject_labels,
+                    )
+
+            full_vocab_horizon_entry: dict[str, Any] | None = None
+            if full_vocab_tuple is not None:
+                fv_clean = _score_single_vocab_bank(
+                    h_preds,
+                    clean_encoded["words"],
+                    h_common_mask,
+                    full_vocab_tuple[0],
+                    full_vocab_tuple[1],
+                    device=device,
+                    subject_ids=clean_subject_labels,
+                )
+                fv_shifted_agg = _aggregate_full_vocab_shifted_metrics(
+                    fv_clean, fv_shifted_by_offset
+                )
+                full_vocab_horizon_entry = {
+                    "clean": fv_clean,
+                    "shifted_aggregate": fv_shifted_agg,
+                    "spliced_same_word": fv_spliced_metrics,
+                }
 
             audit_horizon_entry: dict[str, Any] | None = None
             if audit_test_freq_banks:
@@ -930,6 +1097,7 @@ def run_dascoli_comparison_evaluation(
                 "preroll_modes": sorted(preroll_modes),
                 "spliced_same_word": spliced_metrics,
                 "audit_test_freq_vocab": audit_horizon_entry,
+                "full_vocab": full_vocab_horizon_entry,
             }
 
             row_label = label if h_name == "default" else f"{label} [{h_name}]"
@@ -1133,6 +1301,120 @@ def run_dascoli_comparison_evaluation(
             "summary_rows": audit_rows,
         }
 
+    full_vocab_report: dict[str, Any] | None = None
+    if full_vocab_meta is not None:
+        fv_rows: list[dict[str, Any]] = []
+        fv_flat: list[tuple[str, Mapping[str, Any]]] = []
+        for row_label, h_obj in flat_horizons:
+            fh = h_obj.get("full_vocab")
+            if not isinstance(fh, Mapping):
+                continue
+            fv_flat.append((row_label, fh))
+            cln_f = fh.get("clean") or {}
+            sh_f = fh.get("shifted_aggregate") or {}
+            sp_f = fh.get("spliced_same_word") or {}
+            fv_rows.append(
+                {
+                    "model": row_label,
+                    "fv_clean_micro_top10": cln_f.get("micro_top10"),
+                    "fv_clean_macro_top10": cln_f.get("macro_top10"),
+                    "fv_clean_medr": cln_f.get("median_rank"),
+                    "fv_shifted_micro_top10": sh_f.get("shifted_micro_top10_mean"),
+                    "fv_net_micro_top10": sh_f.get("net_micro_top10"),
+                    "fv_spsw_micro_top10": sp_f.get("micro_top10"),
+                    "fv_spsw_macro_top10": sp_f.get("macro_top10"),
+                    "fv_spsw_medr": sp_f.get("median_rank"),
+                }
+            )
+        if fv_rows:
+            base_fv = fv_rows[0]
+            for frow in fv_rows:
+                c_mic = frow.get("fv_clean_micro_top10")
+                b_mic = base_fv.get("fv_clean_micro_top10")
+                frow["fv_clean_micro_top10_delta_vs_first"] = (
+                    float(c_mic) - float(b_mic)
+                    if c_mic is not None and b_mic is not None
+                    else None
+                )
+                s_mic = frow.get("fv_spsw_micro_top10")
+                bs_mic = base_fv.get("fv_spsw_micro_top10")
+                frow["fv_spsw_micro_top10_delta_vs_first"] = (
+                    float(s_mic) - float(bs_mic)
+                    if s_mic is not None and bs_mic is not None
+                    else None
+                )
+
+        def _compare_pair_fv(
+            cmp_f: Mapping[str, Any],
+            base_f: Mapping[str, Any],
+            base_label: str,
+        ) -> dict[str, Any]:
+            fv_tests: dict[str, Any] = {"baseline_model": base_label}
+            base_cln_ps = ((base_f.get("clean") or {}).get("per_subject") or {}).get(
+                "by_subject"
+            )
+            cmp_cln_ps = ((cmp_f.get("clean") or {}).get("per_subject") or {}).get(
+                "by_subject"
+            )
+            if base_cln_ps and cmp_cln_ps:
+                fv_tests["clean_micro_top10"] = _compute_paired_wilcoxon(
+                    {k: v["micro_top10"] for k, v in cmp_cln_ps.items()},
+                    {k: v["micro_top10"] for k, v in base_cln_ps.items()},
+                )
+                fv_tests["clean_median_rank"] = _compute_paired_wilcoxon(
+                    {k: v["median_rank"] for k, v in cmp_cln_ps.items()},
+                    {k: v["median_rank"] for k, v in base_cln_ps.items()},
+                )
+            base_sh_ps = (
+                (base_f.get("shifted_aggregate") or {}).get("per_subject") or {}
+            ).get("by_subject")
+            cmp_sh_ps = (
+                (cmp_f.get("shifted_aggregate") or {}).get("per_subject") or {}
+            ).get("by_subject")
+            if base_sh_ps and cmp_sh_ps:
+                fv_tests["net_micro_top10"] = _compute_paired_wilcoxon(
+                    {k: v["net_micro_top10"] for k, v in cmp_sh_ps.items()},
+                    {k: v["net_micro_top10"] for k, v in base_sh_ps.items()},
+                )
+            base_sp_ps = (
+                (base_f.get("spliced_same_word") or {}).get("per_subject") or {}
+            ).get("by_subject")
+            cmp_sp_ps = (
+                (cmp_f.get("spliced_same_word") or {}).get("per_subject") or {}
+            ).get("by_subject")
+            if base_sp_ps and cmp_sp_ps:
+                fv_tests["spsw_micro_top10"] = _compute_paired_wilcoxon(
+                    {k: v["micro_top10"] for k, v in cmp_sp_ps.items()},
+                    {k: v["micro_top10"] for k, v in base_sp_ps.items()},
+                )
+            return fv_tests
+
+        fv_vs_first: dict[str, dict[str, Any]] = {}
+        fv_pairwise: dict[str, dict[str, Any]] = {}
+        if len(fv_flat) >= 2:
+            f0_label, f0_obj = fv_flat[0]
+            for cmp_label, cmp_obj in fv_flat[1:]:
+                fv_vs_first[cmp_label] = _compare_pair_fv(cmp_obj, f0_obj, f0_label)
+            for i in range(len(fv_flat)):
+                b_label, b_obj = fv_flat[i]
+                for j in range(i + 1, len(fv_flat)):
+                    c_label, c_obj = fv_flat[j]
+                    fv_pairwise[f"{c_label} vs {b_label}"] = {
+                        "target_model": c_label,
+                        "baseline_model": b_label,
+                        "metrics": (
+                            fv_vs_first[c_label]
+                            if i == 0
+                            else _compare_pair_fv(c_obj, b_obj, b_label)
+                        ),
+                    }
+        full_vocab_report = {
+            "metadata": full_vocab_meta,
+            "summary_rows": fv_rows,
+            "paired_subject_tests_vs_first": fv_vs_first,
+            "paired_subject_tests_pairwise": fv_pairwise,
+        }
+
     return {
         "protocol_name": str(protocol_name),
         "dataset": str(dataset),
@@ -1151,6 +1433,7 @@ def run_dascoli_comparison_evaluation(
         "paired_subject_tests_vs_first": paired_subject_tests_vs_first,
         "paired_subject_tests_pairwise": paired_subject_tests_pairwise,
         "audit_test_freq_vocab": audit_test_freq_report,
+        "full_vocab": full_vocab_report,
         "models": models_report,
     }
 
@@ -1264,6 +1547,73 @@ def format_dascoli_comparison_table(report: Mapping[str, Any]) -> str:
                 f"Net10={_pp(arow.get('net_top10'))} | "
                 f"SpSW10={_pct(arow.get('spsw_top10'))}"
             )
+
+    fv_rep = report.get("full_vocab")
+    if isinstance(fv_rep, Mapping) and fv_rep.get("summary_rows"):
+        fv_meta = fv_rep.get("metadata") or {}
+        lines.append("")
+        lines.append(
+            f"--- Full-Vocab (FV, train |V|={fv_meta.get('vocab_size', '?')}) ---"
+        )
+        fv_headers = [
+            "Model",
+            "FV_Mic10",
+            "FV_Mac10",
+            "FV_MedR",
+            "FV_Sh10",
+            "FV_Net10",
+            "SpSWfv10",
+            "SpSW_MedR",
+        ]
+        fv_hdr_line = f"{fv_headers[0]:<20s} | " + " | ".join(
+            f"{h:>9s}" for h in fv_headers[1:]
+        )
+        lines.append(fv_hdr_line)
+        lines.append("-" * len(fv_hdr_line))
+
+        def _medr(val: Any) -> str:
+            if val is None or (isinstance(val, float) and not np.isfinite(val)):
+                return "   -  "
+            return f"{float(val):7.1f}"
+
+        for frow in fv_rep["summary_rows"]:
+            fcells = [
+                f"{str(frow['model']):<20s}",
+                f"{_pct(frow.get('fv_clean_micro_top10')):>9s}",
+                f"{_pct(frow.get('fv_clean_macro_top10')):>9s}",
+                f"{_medr(frow.get('fv_clean_medr')):>9s}",
+                f"{_pct(frow.get('fv_shifted_micro_top10')):>9s}",
+                f"{_pp(frow.get('fv_net_micro_top10')):>9s}",
+                f"{_pct(frow.get('fv_spsw_micro_top10')):>9s}",
+                f"{_medr(frow.get('fv_spsw_medr')):>9s}",
+            ]
+            lines.append(" | ".join(fcells))
+
+        fv_pw = fv_rep.get("paired_subject_tests_pairwise") or {}
+        if fv_pw:
+            lines.append("--- Full-Vocab Per-Subject Paired Wilcoxon ---")
+            for pair_key, pair_obj in fv_pw.items():
+                m_obj = pair_obj.get("metrics") or {}
+                fparts: list[str] = []
+                for mk, short in (
+                    ("clean_micro_top10", "FV.Cln"),
+                    ("net_micro_top10", "FV.Net"),
+                    ("spsw_micro_top10", "SpSWfv"),
+                ):
+                    st = m_obj.get(mk)
+                    if isinstance(st, Mapping) and st.get("total_subjects"):
+                        fparts.append(
+                            f"{short} {st['mean_diff']*100:+.2f}±{st['sem_diff']*100:.2f}pp "
+                            f"({st['positive_subjects']}/{st['total_subjects']}>0, p={float(st['p_value_two_sided']):.2e})"
+                        )
+                st_med = m_obj.get("clean_median_rank")
+                if isinstance(st_med, Mapping) and st_med.get("total_subjects"):
+                    fparts.append(
+                        f"FV.MedR {st_med['mean_diff']:+.1f}±{st_med['sem_diff']:.1f} "
+                        f"(p={float(st_med['p_value_two_sided']):.2e})"
+                    )
+                if fparts:
+                    lines.append(f"  {pair_key}: " + " | ".join(fparts))
     return "\n".join(lines)
 
 
@@ -1310,6 +1660,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="禁用辅助的 test-freq V250 审计字段（默认开启且与主表严格分离）。",
     )
+    parser.add_argument(
+        "--include-full-vocab",
+        action="store_true",
+        help="额外输出严格基于训练集词表的全词表 FV@10 / FV MedR / SpSWfv 及配对 Wilcoxon 检验。",
+    )
     parser.add_argument("--max-eval-rows", type=int, default=None)
     parser.add_argument("--no-require-cache", action="store_true")
     parser.add_argument("--progress", action="store_true")
@@ -1337,6 +1692,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         skip_shifted=bool(args.skip_shifted),
         skip_spliced=bool(args.skip_spliced),
         include_test_freq_vocab_audit=not bool(args.no_test_freq_audit),
+        include_full_vocab=bool(args.include_full_vocab),
         max_eval_rows=args.max_eval_rows,
         require_cache=not bool(args.no_require_cache),
         show_progress=bool(args.progress),

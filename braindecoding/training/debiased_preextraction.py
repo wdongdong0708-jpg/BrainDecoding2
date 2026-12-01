@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import numpy as np
 import torch
@@ -25,6 +27,39 @@ from braindecoding.training.word_encoder_training import (
     resolve_amp_dtype,
 )
 
+def _load_preextracted_pt(path: Path) -> Any:
+    """优先使用 mmap=True 只读加载大型预提取 .pt 缓存，避免 12GB RAM 环境加载多错位缓存时 OOM。"""
+    try:
+        return torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    except Exception:
+        return torch.load(path, map_location="cpu", weights_only=False)
+
+
+def _alloc_disk_memmap_tensor(
+    memmap_dir: Path,
+    name: str,
+    shape: tuple[int, int],
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, np.memmap]:
+    """在本地临时盘创建 memmap 支持的 CPU 张量（兼容 float16 / bfloat16 / float32），几乎零主机 RAM 占用。"""
+    memmap_dir.mkdir(parents=True, exist_ok=True)
+    file_path = memmap_dir / f"{name}.bin"
+    if dtype == torch.float16:
+        mm = np.memmap(file_path, dtype=np.float16, mode="w+", shape=shape)
+        tensor = torch.from_numpy(mm)
+    elif dtype == torch.bfloat16:
+        mm = np.memmap(file_path, dtype=np.uint16, mode="w+", shape=shape)
+        tensor = torch.from_numpy(mm).view(torch.bfloat16)
+    else:
+        mm = np.memmap(file_path, dtype=np.float32, mode="w+", shape=shape)
+        tensor = torch.from_numpy(mm)
+    return tensor, mm
+
+
+def _as_disk_dtype_no_copy(tensor: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+    return tensor if tensor.dtype == target_dtype else tensor.to(dtype=target_dtype)
+
+
 def _resolve_preextract_batch_size(batch_size: int, device: torch.device) -> int:
     """根据显存容量为预提取选择安全高效的批大小（<20GB 如 T4 上限 512 防显存抖动）。"""
     bs = max(1, int(batch_size))
@@ -38,6 +73,53 @@ def _resolve_preextract_batch_size(batch_size: int, device: torch.device) -> int
         except Exception:
             pass
     return bs
+
+
+def _extract_stage1_batch(
+    model,
+    signals: torch.Tensor,
+    subject_indices: torch.Tensor,
+    *,
+    return_pre_head: bool,
+    return_raw_h_bins: bool,
+    project_h_bins_fn,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """统一提取单个批次的冻结 Stage-1 特征 (z_norm, h_pre_or_None, h_bins_or_proj_or_None)。"""
+    ctx = getattr(model, "context_transformer", None)
+    bins_only = bool(
+        ctx is not None and getattr(ctx, "bins_only_extra_features", False)
+    )
+    need_bins = bool(return_raw_h_bins or project_h_bins_fn is not None)
+    if (
+        bins_only
+        and need_bins
+        and hasattr(model.brain_encoder, "encode_with_trunk_bins")
+    ):
+        bin_steps = int(getattr(ctx, "neighbor_bin_steps", 10))
+        z_raw, h_bins = model.brain_encoder.encode_with_trunk_bins(
+            signals, subject_indices, bin_steps=bin_steps
+        )
+        z = F.normalize(z_raw, dim=-1)
+        h_bins_out = h_bins if return_raw_h_bins else project_h_bins_fn(h_bins)
+        return z, None, h_bins_out
+    if (return_pre_head or need_bins) and hasattr(
+        model.brain_encoder, "encode_with_pre_head"
+    ):
+        z_raw, h_pre_raw, h_bins = model.brain_encoder.encode_with_pre_head(
+            signals, subject_indices
+        )
+        z = F.normalize(z_raw, dim=-1)
+        h_pre = h_pre_raw if return_pre_head else None
+        if return_raw_h_bins:
+            h_bins_out = h_bins
+        elif project_h_bins_fn is not None:
+            h_bins_out = project_h_bins_fn(h_bins)
+        else:
+            h_bins_out = None
+        return z, h_pre, h_bins_out
+    z = F.normalize(model.brain_encoder(signals, subject_indices), dim=-1)
+    h_pre = z if return_pre_head else None
+    return z, h_pre, None
 
 
 def _can_use_recording_grouped_fast_extract(dataset_obj) -> bool:
@@ -77,6 +159,8 @@ def _extract_word_window_dataset_multi_shift_fast(
     return_raw_h_bins: bool = False,
     project_h_bins_fn=None,
     store_dtype: torch.dtype | None = None,
+    memmap_dir: Path | None = None,
+    memmap_threshold_bytes: int = 1024 * 1024 * 1024,
 ) -> tuple[
     dict[float, torch.Tensor],
     dict[float, torch.Tensor | None],
@@ -169,6 +253,24 @@ def _extract_word_window_dataset_multi_shift_fast(
     z_by_shift: dict[float, torch.Tensor | None] = {s: None for s in shift_list}
     pre_by_shift: dict[float, torch.Tensor | None] = {s: None for s in shift_list}
     bins_by_shift: dict[float, torch.Tensor | None] = {s: None for s in shift_list}
+    elem_bytes = 2 if store_dtype in {torch.float16, torch.bfloat16} else 4
+
+    def _alloc_shift_buf(kind: str, shift_val: float, feat_dim: int) -> torch.Tensor:
+        est_total_bytes = int(n_total) * int(feat_dim) * int(elem_bytes) * max(1, len(shift_list))
+        if memmap_dir is not None and est_total_bytes >= int(memmap_threshold_bytes):
+            safe_s = f"{shift_val:+.2f}".replace("+", "p").replace("-", "m").replace(".", "_")
+            tensor, _ = _alloc_disk_memmap_tensor(
+                Path(memmap_dir),
+                f"{kind}_{safe_s}",
+                (n_total, int(feat_dim)),
+                store_dtype,
+            )
+            return tensor
+        return torch.empty(
+            (n_total, int(feat_dim)),
+            dtype=store_dtype,
+            device="cpu",
+        )
 
     try:
         if need_preroll_neg and hasattr(dataset_obj, "ensure_preroll_buffers"):
@@ -346,25 +448,21 @@ def _extract_word_window_dataset_multi_shift_fast(
                                 dtype=eff_amp_dtype,
                                 enabled=use_amp,
                             ):
-                                if need_stage1_extras and has_pre_head:
-                                    z_raw, h_pre, h_bins = (
-                                        model.brain_encoder.encode_with_pre_head(
-                                            signals, subj_t
-                                        )
+                                if need_stage1_extras:
+                                    z, h_pre, h_bins_out = _extract_stage1_batch(
+                                        model,
+                                        signals,
+                                        subj_t,
+                                        return_pre_head=return_pre_head,
+                                        return_raw_h_bins=return_raw_h_bins,
+                                        project_h_bins_fn=project_h_bins_fn,
                                     )
-                                    z = F.normalize(z_raw, dim=-1)
-                                    if return_raw_h_bins:
-                                        h_bins_out = h_bins
-                                    elif project_h_bins_fn is not None:
-                                        h_bins_out = project_h_bins_fn(h_bins)
-                                    else:
-                                        h_bins_out = None
                                 else:
                                     z = F.normalize(
                                         model.brain_encoder(signals, subj_t),
                                         dim=-1,
                                     )
-                                    h_pre = z if return_pre_head else None
+                                    h_pre = None
                                     h_bins_out = None
 
                             z_cpu = z.to(device="cpu", dtype=store_dtype)
@@ -375,10 +473,8 @@ def _extract_word_window_dataset_multi_shift_fast(
                                 and np.all(np.diff(chunk_rows) == 1)
                             )
                             if z_by_shift[f_s] is None:
-                                z_by_shift[f_s] = torch.empty(
-                                    (n_total, int(z_cpu.shape[-1])),
-                                    dtype=store_dtype,
-                                    device="cpu",
+                                z_by_shift[f_s] = _alloc_shift_buf(
+                                    "z", f_s, int(z_cpu.shape[-1])
                                 )
                             if is_contig:
                                 r0 = int(chunk_rows[0])
@@ -391,10 +487,8 @@ def _extract_word_window_dataset_multi_shift_fast(
                             if return_pre_head and h_pre is not None:
                                 pre_cpu = h_pre.to(device="cpu", dtype=store_dtype)
                                 if pre_by_shift[f_s] is None:
-                                    pre_by_shift[f_s] = torch.empty(
-                                        (n_total, int(pre_cpu.shape[-1])),
-                                        dtype=store_dtype,
-                                        device="cpu",
+                                    pre_by_shift[f_s] = _alloc_shift_buf(
+                                        "pre", f_s, int(pre_cpu.shape[-1])
                                     )
                                 if is_contig:
                                     r0 = int(chunk_rows[0])
@@ -409,10 +503,8 @@ def _extract_word_window_dataset_multi_shift_fast(
                                     device="cpu", dtype=store_dtype
                                 )
                                 if bins_by_shift[f_s] is None:
-                                    bins_by_shift[f_s] = torch.empty(
-                                        (n_total, int(bins_cpu.shape[-1])),
-                                        dtype=store_dtype,
-                                        device="cpu",
+                                    bins_by_shift[f_s] = _alloc_shift_buf(
+                                        "bins", f_s, int(bins_cpu.shape[-1])
                                     )
                                 if is_contig:
                                     r0 = int(chunk_rows[0])
@@ -606,6 +698,8 @@ def _extract_single_dataset_stage1_features(
     return_pre_head: bool = True,
     return_raw_h_bins: bool = False,
     project_h_bins_fn=None,
+    store_dtype: torch.dtype | None = None,
+    memmap_dir: Path | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """单遍提取冻结 Stage-1 的 (z_norm, h_pre, h_bins_or_proj)，支持真实 MEG 极速录音路径与合成脉冲流 GPU 快路径。"""
     model.brain_encoder.eval()
@@ -627,6 +721,8 @@ def _extract_single_dataset_stage1_features(
             return_pre_head=bool(return_pre_head),
             return_raw_h_bins=bool(return_raw_h_bins),
             project_h_bins_fn=project_h_bins_fn,
+            store_dtype=store_dtype,
+            memmap_dir=memmap_dir,
         )
         return z_map[f_s], pre_map[f_s], bins_map[f_s]
 
@@ -720,26 +816,14 @@ def _extract_single_dataset_stage1_features(
                         dtype=eff_amp_dtype,
                         enabled=use_amp,
                     ):
-                        if has_pre_head:
-                            z_raw, h_pre, h_bins = (
-                                model.brain_encoder.encode_with_pre_head(
-                                    signals, subject_indices
-                                )
-                            )
-                            z = F.normalize(z_raw, dim=-1)
-                            if return_raw_h_bins:
-                                h_bins_out = h_bins
-                            elif project_h_bins_fn is not None:
-                                h_bins_out = project_h_bins_fn(h_bins)
-                            else:
-                                h_bins_out = None
-                        else:
-                            z = F.normalize(
-                                model.brain_encoder(signals, subject_indices),
-                                dim=-1,
-                            )
-                            h_pre = z if return_pre_head else None
-                            h_bins_out = None
+                        z, h_pre, h_bins_out = _extract_stage1_batch(
+                            model,
+                            signals,
+                            subject_indices,
+                            return_pre_head=bool(return_pre_head),
+                            return_raw_h_bins=bool(return_raw_h_bins),
+                            project_h_bins_fn=project_h_bins_fn,
+                        )
                     z_chunks.append(z.to(device="cpu", dtype=store_dtype))
                     if return_pre_head and h_pre is not None:
                         pre_chunks.append(h_pre.to(device="cpu", dtype=store_dtype))
@@ -776,9 +860,17 @@ def _extract_static_dataset_metadata(
         dataset_obj, "_embedding_tensors"
     ):
         words = list(dataset_obj._words)
-        targets = torch.stack(
-            [dataset_obj._embedding_tensors[w] for w in words], dim=0
+        # 通过词表去重张量 [V, D] + 索引在目标设备展开 targets，避免 70 万行在 CPU 分配 ~2.9 GB 临时内存
+        vocab_words = list(dataset_obj._embedding_tensors.keys())
+        word_to_vid = {w: i for i, w in enumerate(vocab_words)}
+        vocab_bank = torch.stack(
+            [dataset_obj._embedding_tensors[w] for w in vocab_words], dim=0
         ).to(device=device, dtype=torch.float32)
+        word_vids = torch.as_tensor(
+            [word_to_vid[w] for w in words], dtype=torch.long, device=device
+        )
+        targets = vocab_bank.index_select(0, word_vids)
+        del vocab_bank, word_vids
         subject_indices = dataset_obj._subject_index_tensors.to(
             device=device, dtype=torch.long
         )
@@ -1307,16 +1399,28 @@ def _preextract_with_prehead_or_session_calibration(
     """支持 pre-head 解坍缩特征（h_pre + 可选 PCA(h_bins)）与在线因果会话校准的预提取快路径。"""
     ctx = getattr(model, "context_transformer", None)
     need_pre_head = bool(getattr(ctx, "uses_pre_head_features", False))
+    bins_only = bool(
+        need_pre_head and getattr(ctx, "bins_only_extra_features", False)
+    )
+    need_h_pre = bool(need_pre_head and not bins_only)
     need_bins_pca = bool(need_pre_head and getattr(ctx, "use_h_bins_pca", False))
     need_sess_cal = bool(getattr(ctx, "session_calibration_enabled", False))
     pca_dim = int(getattr(ctx, "h_bins_pca_dim", 0)) if need_bins_pca else 0
     m0 = float(getattr(ctx, "session_calibration_m0", 50.0))
     lag_gap = int(getattr(ctx, "session_calibration_lag_gap", 2))
     alpha_cal = float(getattr(ctx, "session_calibration_alpha", 1.0))
-    profile = (
-        f"op3a_pre{int(need_pre_head)}_pca{pca_dim}"
-        f"_sc{int(need_sess_cal)}_m0{m0:g}_g{lag_gap}_a{alpha_cal:g}"
-    )
+    if bins_only:
+        bin_steps = int(getattr(ctx, "neighbor_bin_steps", 10))
+        bin_dim = int(getattr(ctx, "bin_feature_dimension", 0))
+        profile = (
+            f"v1nbins_s{bin_steps}_d{bin_dim}_pca{pca_dim}"
+            f"_sc{int(need_sess_cal)}_m0{m0:g}_g{lag_gap}_a{alpha_cal:g}"
+        )
+    else:
+        profile = (
+            f"op3a_pre{int(need_pre_head)}_pca{pca_dim}"
+            f"_sc{int(need_sess_cal)}_m0{m0:g}_g{lag_gap}_a{alpha_cal:g}"
+        )
 
     cache_file: Path | None = None
     if cache_to_disk and word_ckpt_sha256:
@@ -1342,9 +1446,7 @@ def _preextract_with_prehead_or_session_calibration(
         if cache_file.is_file():
             t0 = time.perf_counter()
             try:
-                saved = torch.load(
-                    cache_file, map_location="cpu", weights_only=False
-                )
+                saved = _load_preextracted_pt(cache_file)
                 has_self_ok = (not need_pre_head) or (
                     saved.get("train_clean_self") is not None
                     and saved.get("val_clean_self") is not None
@@ -1492,9 +1594,7 @@ def _preextract_with_prehead_or_session_calibration(
             if not donor_path.is_file():
                 continue
             try:
-                donor = torch.load(
-                    donor_path, map_location="cpu", weights_only=False
-                )
+                donor = _load_preextracted_pt(donor_path)
                 if (
                     isinstance(donor, dict)
                     and donor.get("train_clean_z") is not None
@@ -1533,155 +1633,189 @@ def _preextract_with_prehead_or_session_calibration(
         and donor_train_z_raw is not None
         and donor_val_z_raw is not None
     )
-    if reused_raw_clean:
-        train_z_raw = donor_train_z_raw
-        train_h_pre_raw = None
-        train_h_bins_obj = None
-        print(
-            " [Pre-Extract Cache] Reused raw Clean 0s (Train & Val) from matching Stage-1 cache "
-            "and applied in-memory causal session calibration (zero CNN recomputation).",
-            flush=True,
-        )
-    else:
-        train_z_raw, train_h_pre_raw, train_h_bins_obj = (
-            _extract_single_dataset_stage1_features(
-                model,
-                train_ds,
-                device=device,
-                batch_size=batch_size,
-                amp=amp,
-                amp_dtype=eff_amp_dtype,
-                temporal_shift_seconds=0.0,
-                shift_mode=norm_shift_mode,
-                preroll_seconds=eff_preroll,
-                show_progress=show_progress,
-                progress_desc=(
-                    "Pre-extract [Train | Clean 0s + PreHead]"
-                    if need_pre_head
-                    else "Pre-extract [Train | Clean 0s]"
-                ),
-                return_pre_head=need_pre_head,
-                return_raw_h_bins=need_raw_bins_on_train,
-                project_h_bins_fn=(
-                    ctx.project_h_bins
-                    if (need_bins_pca and not need_raw_bins_on_train)
-                    else None
-                ),
+    train_tmp_mmap = tempfile.TemporaryDirectory(prefix="braindecoding_preextract_tr_")
+    try:
+        if reused_raw_clean:
+            train_z_raw = donor_train_z_raw
+            train_h_pre_raw = None
+            train_h_bins_obj = None
+            print(
+                " [Pre-Extract Cache] Reused raw Clean 0s (Train & Val) from matching Stage-1 cache "
+                "and applied in-memory causal session calibration (zero CNN recomputation).",
+                flush=True,
             )
-        )
-
-    # 严格仅基于训练集原始特征初始化均值与 Top-K PCA 基（绝不触碰 val/test）
-    if (
-        hasattr(ctx, "set_clean_input_mean")
-        and not bool(getattr(ctx, "clean_input_mean_ready", torch.tensor(False)).item())
-    ):
-        ctx.set_clean_input_mean(train_z_raw.float().mean(dim=0))
-    if (
-        need_pre_head
-        and train_h_pre_raw is not None
-        and hasattr(ctx, "set_pre_head_mean")
-        and getattr(ctx, "pre_head_mean_ready", None) is not None
-        and not bool(ctx.pre_head_mean_ready.item())
-    ):
-        ctx.set_pre_head_mean(train_h_pre_raw.float().mean(dim=0))
-
-    train_h_bins_proj: torch.Tensor | None = None
-    if need_bins_pca:
-        if need_raw_bins_on_train and train_h_bins_obj is not None:
-            ctx.fit_h_bins_pca(
-                train_h_bins_obj,
-                recording_ids=train_meta["recording_ids"],
-                subject_indices=train_meta["subject_indices"],
-                onset_seconds=train_meta["onset_seconds"],
-            )
-            # 分块线性投影后立即释放原始 1280-d h_bins 节省内存
-            proj_chunks: list[torch.Tensor] = []
-            n_tr = int(train_h_bins_obj.shape[0])
-            for s_i in range(0, n_tr, 16384):
-                e_i = min(s_i + 16384, n_tr)
-                proj_chunks.append(
-                    ctx.project_h_bins(
-                        train_h_bins_obj[s_i:e_i].to(device=device)
-                    ).to(device="cpu", dtype=train_z_raw.dtype)
-                )
-            train_h_bins_proj = torch.cat(proj_chunks, dim=0)
-            del train_h_bins_obj, proj_chunks
         else:
-            train_h_bins_proj = train_h_bins_obj
-
-    if reused_raw_clean:
-        val_z_raw = donor_val_z_raw
-        val_h_pre_raw = None
-        val_h_bins_proj = None
-    else:
-        val_z_raw, val_h_pre_raw, val_h_bins_proj = (
-            _extract_single_dataset_stage1_features(
-                model,
-                val_ds,
-                device=device,
-                batch_size=batch_size,
-                amp=amp,
-                amp_dtype=eff_amp_dtype,
-                temporal_shift_seconds=0.0,
-                shift_mode=norm_shift_mode,
-                preroll_seconds=eff_preroll,
-                show_progress=show_progress,
-                progress_desc=(
-                    "Pre-extract [Val   | Clean 0s + PreHead]"
-                    if need_pre_head
-                    else "Pre-extract [Val   | Clean 0s]"
-                ),
-                return_pre_head=need_pre_head,
-                return_raw_h_bins=False,
-                project_h_bins_fn=(ctx.project_h_bins if need_bins_pca else None),
-            )
-        )
-        # 顺带保存一份原始未校准 Clean 0s 缓存，供后续 R1/V1/R2 任意顺序运行直接复用
-        if (not need_pre_head) and cache_to_disk and word_ckpt_sha256:
-            try:
-                raw_clean_path = _preextracted_cache_path(
-                    dataset=dataset,
-                    subset_tag=subset_tag,
-                    word_ckpt_sha256=word_ckpt_sha256,
-                    window_seconds=window_seconds,
-                    window_start_offset_seconds=window_start_offset_seconds,
-                    shift_seconds=[],
-                    train_len=len(train_ds),
-                    val_len=len(val_ds),
-                    shift_mode="deterministic_circular",
-                    baseline_seconds=eff_baseline,
-                    causal_highpass_seconds=eff_causal_hp,
-                    causal_highpass_mode=eff_hp_mode,
-                    causal_highpass_hz=eff_hp_hz,
-                    causal_highpass_order=eff_hp_order,
-                    clamp=eff_clamp,
+            train_z_raw, train_h_pre_raw, train_h_bins_obj = (
+                _extract_single_dataset_stage1_features(
+                    model,
+                    train_ds,
+                    device=device,
+                    batch_size=batch_size,
+                    amp=amp,
+                    amp_dtype=eff_amp_dtype,
+                    temporal_shift_seconds=0.0,
+                    shift_mode=norm_shift_mode,
+                    preroll_seconds=eff_preroll,
+                    show_progress=show_progress,
+                    progress_desc=(
+                        "Pre-extract [Train | Clean 0s + TrunkBins]"
+                        if bins_only
+                        else (
+                            "Pre-extract [Train | Clean 0s + PreHead]"
+                            if need_pre_head
+                            else "Pre-extract [Train | Clean 0s]"
+                        )
+                    ),
+                    return_pre_head=need_h_pre,
+                    return_raw_h_bins=need_raw_bins_on_train,
+                    project_h_bins_fn=(
+                        ctx.project_h_bins
+                        if (need_bins_pca and not need_raw_bins_on_train)
+                        else None
+                    ),
+                    store_dtype=feature_dtype,
+                    memmap_dir=(
+                        Path(train_tmp_mmap.name)
+                        if need_raw_bins_on_train
+                        else None
+                    ),
                 )
-                if not raw_clean_path.is_file():
-                    raw_tmp = raw_clean_path.with_suffix(".pt.tmp")
-                    torch.save(
-                        {
-                            "word_ckpt_sha256": str(word_ckpt_sha256),
-                            "shift_mode": "deterministic_circular",
-                            "preroll_seconds": eff_preroll,
-                            "train_clean_z": train_z_raw.to(dtype=z_disk_dtype),
-                            "val_clean_z": val_z_raw.to(dtype=z_disk_dtype),
-                            "train_shifted_z": {},
-                        },
-                        raw_tmp,
-                    )
-                    os.replace(raw_tmp, raw_clean_path)
-            except Exception:
-                pass
+            )
 
-    train_clean_z, train_clean_self = ctx.calibrate_stage1_features(
-        train_z_raw,
-        train_h_pre_raw,
-        train_h_bins_proj,
-        recording_ids=train_meta["recording_ids"],
-        subject_indices=train_meta["subject_indices"],
-        onset_seconds=train_meta["onset_seconds"],
-    )
-    del train_z_raw, train_h_pre_raw, train_h_bins_proj
+        # 严格仅基于训练集原始特征初始化均值与 Top-K PCA 基（绝不触碰 val/test）
+        if (
+            hasattr(ctx, "set_clean_input_mean")
+            and not bool(
+                getattr(ctx, "clean_input_mean_ready", torch.tensor(False)).item()
+            )
+        ):
+            # 分块累计均值，避免将大型 memmap 一次性升为 float32 触发主机 RAM 峰值
+            z_mean_acc = torch.zeros(
+                int(train_z_raw.shape[-1]), dtype=torch.float64
+            )
+            n_z_tr = int(train_z_raw.shape[0])
+            for s_i in range(0, n_z_tr, 16384):
+                e_i = min(s_i + 16384, n_z_tr)
+                z_mean_acc += train_z_raw[s_i:e_i].to(dtype=torch.float64).sum(dim=0)
+            ctx.set_clean_input_mean((z_mean_acc / max(float(n_z_tr), 1.0)).float())
+        if (
+            need_h_pre
+            and train_h_pre_raw is not None
+            and hasattr(ctx, "set_pre_head_mean")
+            and getattr(ctx, "pre_head_mean_ready", None) is not None
+            and not bool(ctx.pre_head_mean_ready.item())
+        ):
+            ctx.set_pre_head_mean(train_h_pre_raw.float().mean(dim=0))
+
+        train_h_bins_proj: torch.Tensor | None = None
+        if need_bins_pca:
+            if need_raw_bins_on_train and train_h_bins_obj is not None:
+                ctx.fit_h_bins_pca(
+                    train_h_bins_obj,
+                    recording_ids=train_meta["recording_ids"],
+                    subject_indices=train_meta["subject_indices"],
+                    onset_seconds=train_meta["onset_seconds"],
+                )
+                # 分块线性投影后立即释放原始高维 h_bins（含 SSD memmap）节省内存
+                proj_chunks: list[torch.Tensor] = []
+                n_tr = int(train_h_bins_obj.shape[0])
+                for s_i in range(0, n_tr, 16384):
+                    e_i = min(s_i + 16384, n_tr)
+                    proj_chunks.append(
+                        ctx.project_h_bins(
+                            train_h_bins_obj[s_i:e_i].to(device=device)
+                        ).to(device="cpu", dtype=train_z_raw.dtype)
+                    )
+                train_h_bins_proj = torch.cat(proj_chunks, dim=0)
+                del train_h_bins_obj, proj_chunks
+                gc.collect()
+            else:
+                train_h_bins_proj = train_h_bins_obj
+
+        if reused_raw_clean:
+            val_z_raw = donor_val_z_raw
+            val_h_pre_raw = None
+            val_h_bins_proj = None
+        else:
+            val_z_raw, val_h_pre_raw, val_h_bins_proj = (
+                _extract_single_dataset_stage1_features(
+                    model,
+                    val_ds,
+                    device=device,
+                    batch_size=batch_size,
+                    amp=amp,
+                    amp_dtype=eff_amp_dtype,
+                    temporal_shift_seconds=0.0,
+                    shift_mode=norm_shift_mode,
+                    preroll_seconds=eff_preroll,
+                    show_progress=show_progress,
+                    progress_desc=(
+                        "Pre-extract [Val   | Clean 0s + TrunkBins]"
+                        if bins_only
+                        else (
+                            "Pre-extract [Val   | Clean 0s + PreHead]"
+                            if need_pre_head
+                            else "Pre-extract [Val   | Clean 0s]"
+                        )
+                    ),
+                    return_pre_head=need_h_pre,
+                    return_raw_h_bins=False,
+                    project_h_bins_fn=(ctx.project_h_bins if need_bins_pca else None),
+                    store_dtype=feature_dtype,
+                )
+            )
+            # 顺带保存一份原始未校准 Clean 0s 缓存，供后续 R1/V1/R2 任意顺序运行直接复用
+            if (not need_pre_head) and cache_to_disk and word_ckpt_sha256:
+                try:
+                    raw_clean_path = _preextracted_cache_path(
+                        dataset=dataset,
+                        subset_tag=subset_tag,
+                        word_ckpt_sha256=word_ckpt_sha256,
+                        window_seconds=window_seconds,
+                        window_start_offset_seconds=window_start_offset_seconds,
+                        shift_seconds=[],
+                        train_len=len(train_ds),
+                        val_len=len(val_ds),
+                        shift_mode="deterministic_circular",
+                        baseline_seconds=eff_baseline,
+                        causal_highpass_seconds=eff_causal_hp,
+                        causal_highpass_mode=eff_hp_mode,
+                        causal_highpass_hz=eff_hp_hz,
+                        causal_highpass_order=eff_hp_order,
+                        clamp=eff_clamp,
+                    )
+                    if not raw_clean_path.is_file():
+                        raw_tmp = raw_clean_path.with_suffix(".pt.tmp")
+                        torch.save(
+                            {
+                                "word_ckpt_sha256": str(word_ckpt_sha256),
+                                "shift_mode": "deterministic_circular",
+                                "preroll_seconds": eff_preroll,
+                                "train_clean_z": train_z_raw.to(dtype=z_disk_dtype),
+                                "val_clean_z": val_z_raw.to(dtype=z_disk_dtype),
+                                "train_shifted_z": {},
+                            },
+                            raw_tmp,
+                        )
+                        os.replace(raw_tmp, raw_clean_path)
+                except Exception:
+                    pass
+
+        train_clean_z, train_clean_self = ctx.calibrate_stage1_features(
+            train_z_raw,
+            train_h_pre_raw,
+            train_h_bins_proj,
+            recording_ids=train_meta["recording_ids"],
+            subject_indices=train_meta["subject_indices"],
+            onset_seconds=train_meta["onset_seconds"],
+        )
+        # 确保返回张量不再依赖 train_tmp_mmap（memmap 清理前脱离底层文件句柄）
+        if train_clean_z.data_ptr() == train_z_raw.data_ptr():
+            train_clean_z = train_clean_z.clone()
+        del train_z_raw, train_h_pre_raw, train_h_bins_proj
+    finally:
+        gc.collect()
+        train_tmp_mmap.cleanup()
 
     val_clean_z, val_clean_self = ctx.calibrate_stage1_features(
         val_z_raw,
@@ -1703,71 +1837,82 @@ def _preextract_with_prehead_or_session_calibration(
     extracted_shifts_z: dict[float, torch.Tensor] = {}
     extracted_shifts_pre: dict[float, torch.Tensor | None] = {}
     extracted_shifts_bins: dict[float, torch.Tensor | None] = {}
-    if len(missing_shifts_s1) > 1 and _can_use_recording_grouped_fast_extract(train_ds):
-        extracted_shifts_z, extracted_shifts_pre, extracted_shifts_bins = (
-            _extract_word_window_dataset_multi_shift_fast(
-                model,
-                train_ds,
-                shifts=missing_shifts_s1,
-                device=device,
-                batch_size=batch_size,
-                amp=amp,
-                amp_dtype=eff_amp_dtype,
-                shift_mode=norm_shift_mode,
-                preroll_seconds=eff_preroll,
-                show_progress=show_progress,
-                progress_desc=f"Pre-extract [Train | {len(missing_shifts_s1)} shifts ({norm_shift_mode})]",
-                return_pre_head=need_pre_head,
-                return_raw_h_bins=False,
-                project_h_bins_fn=(ctx.project_h_bins if need_bins_pca else None),
-            )
-        )
-
-    for shift_sec in shifts:
-        f_sec = float(shift_sec)
-        if (not need_pre_head) and f_sec in donor_shifted_z_raw:
-            sh_z_raw = donor_shifted_z_raw.pop(f_sec)
-            sh_h_pre_raw, sh_h_bins_proj = None, None
-        elif f_sec in extracted_shifts_z:
-            sh_z_raw = extracted_shifts_z.pop(f_sec)
-            sh_h_pre_raw = extracted_shifts_pre.pop(f_sec, None)
-            sh_h_bins_proj = extracted_shifts_bins.pop(f_sec, None)
-        else:
-            shift_label = (
-                f"{shift_sec:+.0f}s"
-                if abs(shift_sec - round(shift_sec)) < 1e-6
-                else f"{shift_sec:+.1f}s"
-            )
-            sh_z_raw, sh_h_pre_raw, sh_h_bins_proj = (
-                _extract_single_dataset_stage1_features(
+    s1_tmp_mmap = tempfile.TemporaryDirectory(prefix="braindecoding_preextract_s1_")
+    try:
+        if len(missing_shifts_s1) > 1 and _can_use_recording_grouped_fast_extract(train_ds):
+            extracted_shifts_z, extracted_shifts_pre, extracted_shifts_bins = (
+                _extract_word_window_dataset_multi_shift_fast(
                     model,
                     train_ds,
+                    shifts=missing_shifts_s1,
                     device=device,
                     batch_size=batch_size,
                     amp=amp,
                     amp_dtype=eff_amp_dtype,
-                    temporal_shift_seconds=f_sec,
                     shift_mode=norm_shift_mode,
                     preroll_seconds=eff_preroll,
                     show_progress=show_progress,
-                    progress_desc=f"Pre-extract [Train | Shift {shift_label} + PreHead]",
-                    return_pre_head=need_pre_head,
+                    progress_desc=f"Pre-extract [Train | {len(missing_shifts_s1)} shifts ({norm_shift_mode})]",
+                    return_pre_head=need_h_pre,
                     return_raw_h_bins=False,
                     project_h_bins_fn=(ctx.project_h_bins if need_bins_pca else None),
+                    store_dtype=feature_dtype,
+                    memmap_dir=Path(s1_tmp_mmap.name),
                 )
             )
-        sh_z_cal, sh_self_cal = ctx.calibrate_stage1_features(
-            sh_z_raw,
-            sh_h_pre_raw,
-            sh_h_bins_proj,
-            recording_ids=train_meta["recording_ids"],
-            subject_indices=train_meta["subject_indices"],
-            onset_seconds=train_meta["onset_seconds"],
-        )
-        train_shifted_z[f_sec] = sh_z_cal
-        if sh_self_cal is not None:
-            train_shifted_self[f_sec] = sh_self_cal
-        del sh_z_raw, sh_h_pre_raw, sh_h_bins_proj
+
+        for shift_sec in shifts:
+            f_sec = float(shift_sec)
+            if (not need_pre_head) and f_sec in donor_shifted_z_raw:
+                sh_z_raw = donor_shifted_z_raw.pop(f_sec)
+                sh_h_pre_raw, sh_h_bins_proj = None, None
+            elif f_sec in extracted_shifts_z:
+                sh_z_raw = extracted_shifts_z.pop(f_sec)
+                sh_h_pre_raw = extracted_shifts_pre.pop(f_sec, None)
+                sh_h_bins_proj = extracted_shifts_bins.pop(f_sec, None)
+            else:
+                shift_label = (
+                    f"{shift_sec:+.0f}s"
+                    if abs(shift_sec - round(shift_sec)) < 1e-6
+                    else f"{shift_sec:+.1f}s"
+                )
+                sh_z_raw, sh_h_pre_raw, sh_h_bins_proj = (
+                    _extract_single_dataset_stage1_features(
+                        model,
+                        train_ds,
+                        device=device,
+                        batch_size=batch_size,
+                        amp=amp,
+                        amp_dtype=eff_amp_dtype,
+                        temporal_shift_seconds=f_sec,
+                        shift_mode=norm_shift_mode,
+                        preroll_seconds=eff_preroll,
+                        show_progress=show_progress,
+                        progress_desc=f"Pre-extract [Train | Shift {shift_label} + {'TrunkBins' if bins_only else 'PreHead'}]",
+                        return_pre_head=need_h_pre,
+                        return_raw_h_bins=False,
+                        project_h_bins_fn=(ctx.project_h_bins if need_bins_pca else None),
+                        store_dtype=feature_dtype,
+                    )
+                )
+            sh_z_cal, sh_self_cal = ctx.calibrate_stage1_features(
+                sh_z_raw,
+                sh_h_pre_raw,
+                sh_h_bins_proj,
+                recording_ids=train_meta["recording_ids"],
+                subject_indices=train_meta["subject_indices"],
+                onset_seconds=train_meta["onset_seconds"],
+            )
+            train_shifted_z[f_sec] = sh_z_cal
+            if sh_self_cal is not None:
+                train_shifted_self[f_sec] = sh_self_cal
+            del sh_z_raw, sh_h_pre_raw, sh_h_bins_proj
+    finally:
+        extracted_shifts_z.clear()
+        extracted_shifts_pre.clear()
+        extracted_shifts_bins.clear()
+        gc.collect()
+        s1_tmp_mmap.cleanup()
 
     if cache_file is not None:
         try:
@@ -1787,15 +1932,15 @@ def _preextract_with_prehead_or_session_calibration(
             }
             if train_clean_self is not None:
                 disk_payload["train_clean_self"] = train_clean_self.to(
-                    dtype=torch.bfloat16
+                    dtype=z_disk_dtype
                 )
             if val_clean_self is not None:
                 disk_payload["val_clean_self"] = val_clean_self.to(
-                    dtype=torch.bfloat16
+                    dtype=z_disk_dtype
                 )
             if train_shifted_self:
                 disk_payload["train_shifted_self"] = {
-                    float(k): v.to(dtype=torch.bfloat16)
+                    float(k): v.to(dtype=z_disk_dtype)
                     for k, v in train_shifted_self.items()
                 }
             torch.save(disk_payload, tmp_file)
@@ -1923,9 +2068,7 @@ def preextract_frozen_cnn_features(
         if cache_file.is_file():
             t0 = time.perf_counter()
             try:
-                saved = torch.load(
-                    cache_file, map_location="cpu", weights_only=False
-                )
+                saved = _load_preextracted_pt(cache_file)
                 if (
                     isinstance(saved, dict)
                     and saved.get("train_clean_z") is not None
@@ -2028,9 +2171,7 @@ def preextract_frozen_cnn_features(
             if not donor_path.is_file():
                 continue
             try:
-                donor = torch.load(
-                    donor_path, map_location="cpu", weights_only=False
-                )
+                donor = _load_preextracted_pt(donor_path)
                 if (
                     isinstance(donor, dict)
                     and donor.get("train_clean_z") is not None
@@ -2038,14 +2179,14 @@ def preextract_frozen_cnn_features(
                     and len(donor["val_clean_z"]) == len(val_ds)
                 ):
                     if donor_train_clean is None:
-                        donor_train_clean = donor["train_clean_z"].float()
-                        donor_val_clean = donor["val_clean_z"].float()
+                        donor_train_clean = donor["train_clean_z"]
+                        donor_val_clean = donor["val_clean_z"]
                     if donor_mode == norm_shift_mode and isinstance(
                         donor.get("train_shifted_z"), dict
                     ):
                         for sk, sv in donor["train_shifted_z"].items():
                             if len(sv) == len(train_ds) and float(sk) not in donor_shifted:
-                                donor_shifted[float(sk)] = sv.float()
+                                donor_shifted[float(sk)] = sv
             except Exception:
                 continue
 
@@ -2057,6 +2198,8 @@ def preextract_frozen_cnn_features(
     need_clean = not (donor_train_clean is not None and donor_val_clean is not None)
     missing_train_shifts = [float(s) for s in shifts if float(s) not in donor_shifted]
     train_shifted_cpu: dict[float, torch.Tensor] = {}
+    train_clean_cpu: torch.Tensor | None = None
+    val_clean_cpu: torch.Tensor | None = None
 
     if not need_clean:
         train_clean_cpu = donor_train_clean
@@ -2067,131 +2210,146 @@ def preextract_frozen_cnn_features(
         )
 
     batch_train_shifts = ([0.0] if need_clean else []) + missing_train_shifts
-    if len(batch_train_shifts) > 1 and _can_use_recording_grouped_fast_extract(train_ds):
-        # 单遍按录音读盘并在 GPU 端同时切取 Clean 0s + 全部错位条件（I/O 与 H2D 降 6~36x）
-        z_multi_map, _, _ = _extract_word_window_dataset_multi_shift_fast(
+    tmp_mmap_dir = tempfile.TemporaryDirectory(prefix="braindecoding_preextract_")
+    try:
+        if len(batch_train_shifts) >= 1 and _can_use_recording_grouped_fast_extract(train_ds):
+            # 单遍按录音读盘并在 GPU 端切取 Clean 0s + 全部错位条件；大张量自动落盘 memmap 防 12GB RAM OOM
+            z_multi_map, _, _ = _extract_word_window_dataset_multi_shift_fast(
+                model,
+                train_ds,
+                shifts=batch_train_shifts,
+                device=device,
+                batch_size=batch_size,
+                amp=amp,
+                amp_dtype=amp_dtype,
+                shift_mode=norm_shift_mode,
+                preroll_seconds=eff_preroll,
+                show_progress=show_progress,
+                progress_desc=(
+                    "Pre-extract [Train | Clean 0s]"
+                    if (need_clean and not missing_train_shifts)
+                    else (
+                        f"Pre-extract [Train | Clean+{len(missing_train_shifts)} shifts ({norm_shift_mode})]"
+                        if need_clean
+                        else f"Pre-extract [Train | {len(missing_train_shifts)} shifts ({norm_shift_mode})]"
+                    )
+                ),
+                store_dtype=z_disk_dtype,
+                memmap_dir=Path(tmp_mmap_dir.name),
+            )
+            if need_clean:
+                train_clean_cpu = z_multi_map.pop(0.0)
+                val_clean_cpu = _extract_single_dataset_cnn_embeddings(
+                    model,
+                    val_ds,
+                    device=device,
+                    batch_size=batch_size,
+                    amp=amp,
+                    amp_dtype=amp_dtype,
+                    temporal_shift_seconds=0.0,
+                    shift_mode=norm_shift_mode,
+                    preroll_seconds=eff_preroll,
+                    show_progress=show_progress,
+                    progress_desc="Pre-extract [Val   | Clean 0s]",
+                )
+            for shift_sec in shifts:
+                f_sec = float(shift_sec)
+                if f_sec in donor_shifted:
+                    train_shifted_cpu[f_sec] = donor_shifted.pop(f_sec)
+                else:
+                    train_shifted_cpu[f_sec] = z_multi_map.pop(f_sec)
+        else:
+            if need_clean:
+                train_clean_cpu = _extract_single_dataset_cnn_embeddings(
+                    model,
+                    train_ds,
+                    device=device,
+                    batch_size=batch_size,
+                    amp=amp,
+                    amp_dtype=amp_dtype,
+                    temporal_shift_seconds=0.0,
+                    shift_mode=norm_shift_mode,
+                    preroll_seconds=eff_preroll,
+                    show_progress=show_progress,
+                    progress_desc="Pre-extract [Train | Clean 0s]",
+                )
+                val_clean_cpu = _extract_single_dataset_cnn_embeddings(
+                    model,
+                    val_ds,
+                    device=device,
+                    batch_size=batch_size,
+                    amp=amp,
+                    amp_dtype=amp_dtype,
+                    temporal_shift_seconds=0.0,
+                    shift_mode=norm_shift_mode,
+                    preroll_seconds=eff_preroll,
+                    show_progress=show_progress,
+                    progress_desc="Pre-extract [Val   | Clean 0s]",
+                )
+            for shift_sec in shifts:
+                f_sec = float(shift_sec)
+                if f_sec in donor_shifted:
+                    train_shifted_cpu[f_sec] = donor_shifted.pop(f_sec)
+                    continue
+                shift_label = f"{shift_sec:+.0f}s" if abs(shift_sec - round(shift_sec)) < 1e-6 else f"{shift_sec:+.1f}s"
+                train_shifted_cpu[f_sec] = _extract_single_dataset_cnn_embeddings(
+                    model,
+                    train_ds,
+                    device=device,
+                    batch_size=batch_size,
+                    amp=amp,
+                    amp_dtype=amp_dtype,
+                    temporal_shift_seconds=f_sec,
+                    shift_mode=norm_shift_mode,
+                    preroll_seconds=eff_preroll,
+                    show_progress=show_progress,
+                    progress_desc=f"Pre-extract [Train | Shift {shift_label} ({norm_shift_mode})]",
+                )
+        donor_shifted.clear()
+        assert train_clean_cpu is not None and val_clean_cpu is not None
+
+        if cache_file is not None:
+            try:
+                tmp_file = cache_file.with_suffix(".pt.tmp")
+                torch.save(
+                    {
+                        "word_ckpt_sha256": str(word_ckpt_sha256),
+                        "shift_mode": norm_shift_mode,
+                        "preroll_seconds": eff_preroll,
+                        "train_clean_z": _as_disk_dtype_no_copy(train_clean_cpu, z_disk_dtype),
+                        "val_clean_z": _as_disk_dtype_no_copy(val_clean_cpu, z_disk_dtype),
+                        "train_shifted_z": {
+                            float(k): _as_disk_dtype_no_copy(v, z_disk_dtype)
+                            for k, v in train_shifted_cpu.items()
+                        },
+                    },
+                    tmp_file,
+                )
+                os.replace(tmp_file, cache_file)
+            except Exception:
+                pass
+
+        elapsed = time.perf_counter() - t0
+        bundle = _finalize_gpu_preextracted_bundle(
             model,
             train_ds,
-            shifts=batch_train_shifts,
-            device=device,
-            batch_size=batch_size,
-            amp=amp,
-            amp_dtype=amp_dtype,
-            shift_mode=norm_shift_mode,
-            preroll_seconds=eff_preroll,
-            show_progress=show_progress,
-            progress_desc=(
-                f"Pre-extract [Train | Clean+{len(missing_train_shifts)} shifts ({norm_shift_mode})]"
-                if need_clean
-                else f"Pre-extract [Train | {len(missing_train_shifts)} shifts ({norm_shift_mode})]"
-            ),
-            store_dtype=z_disk_dtype,
+            val_ds,
+            train_clean_cpu,
+            train_shifted_cpu,
+            val_clean_cpu,
+            device,
+            cache_file=cache_file,
+            loaded_from_disk=False,
+            elapsed=elapsed,
+            feature_dtype=feature_dtype,
         )
-        if need_clean:
-            train_clean_cpu = z_multi_map.pop(0.0)
-            val_clean_cpu = _extract_single_dataset_cnn_embeddings(
-                model,
-                val_ds,
-                device=device,
-                batch_size=batch_size,
-                amp=amp,
-                amp_dtype=amp_dtype,
-                temporal_shift_seconds=0.0,
-                shift_mode=norm_shift_mode,
-                preroll_seconds=eff_preroll,
-                show_progress=show_progress,
-                progress_desc="Pre-extract [Val   | Clean 0s]",
-            )
-        for shift_sec in shifts:
-            f_sec = float(shift_sec)
-            if f_sec in donor_shifted:
-                train_shifted_cpu[f_sec] = donor_shifted.pop(f_sec)
-            else:
-                train_shifted_cpu[f_sec] = z_multi_map.pop(f_sec)
-    else:
-        if need_clean:
-            train_clean_cpu = _extract_single_dataset_cnn_embeddings(
-                model,
-                train_ds,
-                device=device,
-                batch_size=batch_size,
-                amp=amp,
-                amp_dtype=amp_dtype,
-                temporal_shift_seconds=0.0,
-                shift_mode=norm_shift_mode,
-                preroll_seconds=eff_preroll,
-                show_progress=show_progress,
-                progress_desc="Pre-extract [Train | Clean 0s]",
-            )
-            val_clean_cpu = _extract_single_dataset_cnn_embeddings(
-                model,
-                val_ds,
-                device=device,
-                batch_size=batch_size,
-                amp=amp,
-                amp_dtype=amp_dtype,
-                temporal_shift_seconds=0.0,
-                shift_mode=norm_shift_mode,
-                preroll_seconds=eff_preroll,
-                show_progress=show_progress,
-                progress_desc="Pre-extract [Val   | Clean 0s]",
-            )
-        for shift_sec in shifts:
-            f_sec = float(shift_sec)
-            if f_sec in donor_shifted:
-                train_shifted_cpu[f_sec] = donor_shifted.pop(f_sec)
-                continue
-            shift_label = f"{shift_sec:+.0f}s" if abs(shift_sec - round(shift_sec)) < 1e-6 else f"{shift_sec:+.1f}s"
-            train_shifted_cpu[f_sec] = _extract_single_dataset_cnn_embeddings(
-                model,
-                train_ds,
-                device=device,
-                batch_size=batch_size,
-                amp=amp,
-                amp_dtype=amp_dtype,
-                temporal_shift_seconds=f_sec,
-                shift_mode=norm_shift_mode,
-                preroll_seconds=eff_preroll,
-                show_progress=show_progress,
-                progress_desc=f"Pre-extract [Train | Shift {shift_label} ({norm_shift_mode})]",
-            )
-    donor_shifted.clear()
-
-    if cache_file is not None:
-        try:
-            tmp_file = cache_file.with_suffix(".pt.tmp")
-            torch.save(
-                {
-                    "word_ckpt_sha256": str(word_ckpt_sha256),
-                    "shift_mode": norm_shift_mode,
-                    "preroll_seconds": eff_preroll,
-                    "train_clean_z": train_clean_cpu.to(dtype=z_disk_dtype),
-                    "val_clean_z": val_clean_cpu.to(dtype=z_disk_dtype),
-                    "train_shifted_z": {
-                        float(k): v.to(dtype=z_disk_dtype)
-                        for k, v in train_shifted_cpu.items()
-                    },
-                },
-                tmp_file,
-            )
-            os.replace(tmp_file, cache_file)
-        except Exception:
-            pass
-
-    elapsed = time.perf_counter() - t0
-    return _finalize_gpu_preextracted_bundle(
-        model,
-        train_ds,
-        val_ds,
-        train_clean_cpu,
-        train_shifted_cpu,
-        val_clean_cpu,
-        device,
-        cache_file=cache_file,
-        loaded_from_disk=False,
-        elapsed=elapsed,
-        feature_dtype=feature_dtype,
-    )
+        return bundle
+    finally:
+        train_clean_cpu = None
+        val_clean_cpu = None
+        train_shifted_cpu.clear()
+        gc.collect()
+        tmp_mmap_dir.cleanup()
 
 
 def refresh_preextracted_train_features(
@@ -2220,6 +2378,10 @@ def refresh_preextracted_train_features(
         ctx_mod is not None and getattr(ctx_mod, "session_calibration_enabled", False)
     )
     if need_pre_head or need_sess_cal:
+        bins_only = bool(
+            need_pre_head and getattr(ctx_mod, "bins_only_extra_features", False)
+        )
+        need_h_pre = bool(need_pre_head and not bins_only)
         need_bins_pca = bool(
             need_pre_head and getattr(ctx_mod, "use_h_bins_pca", False)
         )
@@ -2236,7 +2398,7 @@ def refresh_preextracted_train_features(
             preroll_seconds=eff_preroll,
             show_progress=show_progress,
             progress_desc="Refresh [Train | Clean 0s + PreHead]",
-            return_pre_head=need_pre_head,
+            return_pre_head=need_h_pre,
             return_raw_h_bins=False,
             project_h_bins_fn=(ctx_mod.project_h_bins if need_bins_pca else None),
         )
@@ -2272,7 +2434,7 @@ def refresh_preextracted_train_features(
                     preroll_seconds=eff_preroll,
                     show_progress=show_progress,
                     progress_desc=f"Refresh [Train | Shift {f_sec:+.0f}s + PreHead]",
-                    return_pre_head=need_pre_head,
+                    return_pre_head=need_h_pre,
                     return_raw_h_bins=False,
                     project_h_bins_fn=(
                         ctx_mod.project_h_bins if need_bins_pca else None
