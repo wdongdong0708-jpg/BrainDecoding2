@@ -591,8 +591,11 @@ def test_pallier2025_read_configs_and_colab_notebook() -> None:
     by_id = {c["id"]: "".join(c.get("source", [])) for c in nb["cells"]}
     assert "features_pallier2025_read_n10.tar" in by_id["pr-a3-cache-n10"]
     assert "sti101_triggers" in by_id["pr-a3-cache-n10"]
+    assert "sync && sleep 15" in by_id["pr-a3-cache-n10"]
     assert "features_pallier2025_read_n50.tar" in by_id["pr-a4-cache-n50-resumable"]
     assert "sti101_triggers" in by_id["pr-a4-cache-n50-resumable"]
+    assert "sync && sleep 15" in by_id["pr-a4-cache-n50-resumable"]
+    assert "flush_and_unmount" in by_id["pr-a5-flush-drive"]
     assert "sti101_triggers" in by_id["pr-b3-unpack-and-split"]
     assert "--no-siamese-debiased" in by_id["pr-b4-train-protocol-b"]
     assert "--no-siamese-debiased" in by_id["pr-b5-train-protocol-a"]
