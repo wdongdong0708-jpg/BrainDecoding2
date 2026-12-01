@@ -1,0 +1,15 @@
+# Pallier2025 全量法语 MEG（协议 A / R4a：R3 + 全训练词表 Logit-Adjusted CE 混合难负样本对齐损失）
+# 结合 SigLIP(0.5) 与全词表 LA-FV-CE(0.5, alpha_prior=1.0, label_smoothing=0.0)，配合 text_cone_axis 锁定防坍缩。
+extends: ./pallier2025_full_signed_fir_lru_context.yaml
+
+loss:
+  name: hybrid_siglip_full_vocab_ce
+  siglip_weight: 0.5
+  ce_weight: 0.5
+  initial_temperature: 10.0
+  initial_bias: -10.0
+  identical_candidates_threshold: 0.999
+  ce_initial_temperature: 12.0
+  ce_max_temperature: 18.0
+  alpha_prior: 1.0
+  label_smoothing: 0.0

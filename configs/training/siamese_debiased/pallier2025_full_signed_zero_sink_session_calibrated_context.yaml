@@ -1,0 +1,11 @@
+# Pallier2025 全量法语 MEG（协议 A / R2：R1 + Stage-2 入口在线因果录音偏移校准 CausalPast[-inf, -2]）
+# 不触碰 Stage-1 权重，仅在 Stage-2 入口清除跨被试/跨录音低频漂移（srf30），为 R3 长程复极点扫清漂移干扰。
+extends: ./pallier2025_full_signed_zero_sink_context.yaml
+
+model:
+  transformer:
+    session_calibration:
+      enabled: true
+      shrinkage_m0: 50.0
+      lag_gap: 2
+      alpha: 1.0

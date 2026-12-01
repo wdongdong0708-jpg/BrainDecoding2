@@ -1,0 +1,11 @@
+# Pallier2025 全量法语 MEG（协议 A 专属 / R3b：R3 + 录音级跨句连续块递推，chunk=64 词, bs=256）
+# 严格仅限录音整段划分的协议 A（Protocol B 句级 80/10/10 划分已被防泄漏闸门物理禁止），
+# 每批容纳 4 个来自不同录音/被试的 64 词连续片段（跨 ~4-5 句），检验跨句篇章主题对复数对角 LRU 的净增益。
+extends: ./pallier2025_full_signed_fir_lru_context.yaml
+
+dataset:
+  context_grouping_mode: recording_chunk
+  recording_chunk_words: 64
+
+training:
+  batch_size: 256

@@ -33,6 +33,9 @@ from braindecoding.models.spatial import (
     SubjectLinear,
     project_scalp_positions,
 )
+from braindecoding.models.fir_lru_context_encoder import (
+    SignedFirLruAdditiveEncoder,
+)
 from braindecoding.models.transformer import (
     AdaptiveDirectionalBiasGate,
     EventTimeInteractionBias,
@@ -71,6 +74,7 @@ __all__ = [
     "SalienceGatedAdditiveEncoder",
     "SalienceGatedAdditiveV2Encoder",
     "SignedDeCollapseAdditiveEncoder",
+    "SignedFirLruAdditiveEncoder",
     "apply_causal_session_calibration",
     "build_context_encoder",
     "PreTransformerTrajectoryResidual",

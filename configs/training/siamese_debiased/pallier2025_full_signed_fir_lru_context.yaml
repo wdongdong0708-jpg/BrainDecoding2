@@ -1,0 +1,26 @@
+# Pallier2025 全量法语 MEG（协议 A / R3：无点积 ARMA — 近邻有符号 FIR [-3, +3] + 双向复数对角 LRU |Δ|>=4）
+# 严格正交分工、零跨词 Q·K、零汇聚后非线性、保留入口在线因果去漂移与独立文本锥轴锁。
+extends: ./pallier2025_full_signed_zero_sink_session_calibrated_context.yaml
+
+model:
+  transformer:
+    architecture: signed_fir_lru_additive
+    heads: 16
+    head_dimension: 32
+    fir_left_radius: 3
+    fir_right_radius: 3
+    lru_enabled: true
+    lru_state_dim: 256
+    bidirectional_lru: true
+    lru_r_min: 0.60
+    lru_r_max: 0.96
+    lru_r_ceiling: 0.985
+    lru_max_phase: 0.7853981633974483
+    lru_chunk_size: 128
+    residual_max_norm: 0.65
+    attention_dropout: 0.1
+    session_calibration:
+      enabled: true
+      shrinkage_m0: 50.0
+      lag_gap: 2
+      alpha: 1.0

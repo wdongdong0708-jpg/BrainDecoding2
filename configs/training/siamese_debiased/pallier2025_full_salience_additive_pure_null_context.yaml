@@ -1,0 +1,10 @@
+# Pallier2025 全量法语 MEG（协议 A / R0：PlanB V1 纯零空间验证，eta_train=0.0 + lambda_null=60.0）
+# 消除训练期 eta_train=0.50 与推理期 eta_eval=0.0 的扣除不对称，检验纯错位零空间正则对 V1 的净影响。
+extends: ./pallier2025_full_salience_additive_context.yaml
+
+siamese_debiased:
+  enabled: true
+  debias_mode: null_space
+  eta_0: 0.0
+  eta_train: 0.0
+  lambda_null: 60.0

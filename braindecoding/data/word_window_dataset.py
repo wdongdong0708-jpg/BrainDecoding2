@@ -149,6 +149,66 @@ def add_runtime_context_uid(
     return result
 
 
+def add_recording_chunk_context_uid(
+    table: pd.DataFrame,
+    *,
+    chunk_words: int = DEFAULT_MAX_CONTEXT_WORDS,
+    split_policy: str | None = None,
+) -> pd.DataFrame:
+    """在严格按录音整段划分的协议下，构建同受试者同录音内跨句连续块上下文键（用于 R3b 跨句递推）。
+
+    防泄漏硬闸门：
+    1. 严禁在句级哈希划分（如 ``dascoli_sequence_hash``）上启用；
+    2. 严禁混合多个数据划分（train/val/test）或跨越受试者/录音边界；
+    3. 校验每条录音内事件索引密度 >= 0.50，物理拦截任何按句切碎后的跨句伪拼接。
+    """
+    required = {"受试者", "记录编号", "上下文编号", "记录内序号"}
+    missing = sorted(required - set(table.columns))
+    if missing:
+        raise ValueError(f"recording_chunk 上下文缺少字段：{missing}")
+    chunk_len = int(chunk_words)
+    if chunk_len <= 0:
+        raise ValueError("recording_chunk_words 必须为正整数。")
+    policy_norm = str(split_policy or "").strip().lower()
+    if "sequence_hash" in policy_norm or "sentence" in policy_norm:
+        raise ValueError(
+            f"禁止在句级划分（split_policy={split_policy!r}）上启用 recording_chunk 跨句上下文，"
+            "否则相邻句可能跨 train/val/test 造成泄漏。"
+        )
+    if "数据划分" in table.columns and table["数据划分"].astype(str).nunique() > 1:
+        raise ValueError("recording_chunk 跨句上下文仅允许在单个数据划分（train/val/test）内部构建。")
+
+    result = table.copy()
+    work = result.reset_index(drop=True)
+    chunk_uids = np.empty(len(work), dtype=object)
+    grouped = work.groupby(["受试者", "记录编号"], sort=False)
+    for (_, rec_id), rows in grouped:
+        order = pd.to_numeric(rows["记录内序号"], errors="coerce")
+        if order.isna().any() or not order.is_monotonic_increasing:
+            raise ValueError(f"录音 {rec_id} 内的记录内序号未严格单调递增，无法构建连续跨句块。")
+        if len(rows) >= 8:
+            span = float(order.iloc[-1] - order.iloc[0] + 1.0)
+            density = float(len(rows)) / max(span, 1.0)
+            if density < 0.50:
+                raise ValueError(
+                    f"录音 {rec_id} 在当前划分中的事件连续密度仅 {density:.2f} (<0.50)，"
+                    "疑似句级切分表，已拒绝启用 recording_chunk 跨句上下文以防跨划分泄漏。"
+                )
+        pos_idx = rows.index.to_numpy()
+        rec_str = str(rec_id)
+        for local_i, row_pos in enumerate(pos_idx):
+            chunk_idx = local_i // chunk_len
+            chunk_uids[row_pos] = f"{rec_str}|chunk-{chunk_idx:04d}"
+
+    result[RUNTIME_CONTEXT_COLUMN] = chunk_uids
+    check_groups = result.groupby(RUNTIME_CONTEXT_COLUMN, sort=False)
+    if check_groups["受试者"].nunique().gt(1).any():
+        raise ValueError("recording_chunk 上下文跨受试者。")
+    if check_groups["记录编号"].nunique().gt(1).any():
+        raise ValueError("recording_chunk 上下文跨 recording。")
+    return result
+
+
 def runtime_context_statistics(
     table: pd.DataFrame, max_context_words: int = DEFAULT_MAX_CONTEXT_WORDS
 ) -> dict[str, Any]:
@@ -484,10 +544,28 @@ class WordWindowDataset(Dataset):
         cfg.setdefault("max_context_words", DEFAULT_MAX_CONTEXT_WORDS)
         self.dataset_config = cfg
 
-        self.table = add_runtime_context_uid(
-            source,
-            max_context_words=int(cfg["max_context_words"]),
-        )
+        context_grouping_mode = str(
+            cfg.get("context_grouping_mode", "sentence") or "sentence"
+        ).strip().lower()
+        if context_grouping_mode == "recording_chunk":
+            chunk_words = int(
+                cfg.get("recording_chunk_words", cfg["max_context_words"])
+            )
+            self.table = add_recording_chunk_context_uid(
+                source,
+                chunk_words=chunk_words,
+                split_policy=cfg.get("split_policy"),
+            )
+        elif context_grouping_mode == "sentence":
+            self.table = add_runtime_context_uid(
+                source,
+                max_context_words=int(cfg["max_context_words"]),
+            )
+        else:
+            raise ValueError(
+                f"不支持的 context_grouping_mode={context_grouping_mode!r}，"
+                "可选：'sentence' | 'recording_chunk'。"
+            )
         aliases = {
             "event_id": "事件编号",
             "subject_id": "受试者",

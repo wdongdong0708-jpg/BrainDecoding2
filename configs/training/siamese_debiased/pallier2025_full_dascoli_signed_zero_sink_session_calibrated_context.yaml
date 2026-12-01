@@ -1,0 +1,22 @@
+# Pallier2025 全量法语 MEG（协议 B / R2：对齐 d'Ascoli 3.0s + 80/10/10，R1 + 入口在线因果录音去漂移）
+extends: ./pallier2025_full_signed_zero_sink_session_calibrated_context.yaml
+
+workflow:
+  dataset: pallier2025_full
+  stage: context
+  subject: all
+  precision: bf16-mixed
+  window_seconds: 3.0
+  window_start_offset_seconds: 0.0
+
+dataset:
+  split_policy: dascoli_sequence_hash
+  window_seconds: 3.0
+  window_start_offset_seconds: 0.0
+  baseline_seconds: 0.5
+  clamp: 5.0
+
+cache:
+  event_table: data/cache/derived/pallier2025_full/events/events_dascoli_80_10_10.csv
+  meg_dir: data/cache/derived/pallier2025_full/signals/meg_50hz
+  text_embeddings: data/cache/derived/pallier2025_full/text/t5_large_layer_0_5/embeddings.npz

@@ -1147,6 +1147,18 @@ class SalienceGatedAdditiveV2Encoder(nn.Module):
         self.event_time_interaction_bias = None
         self.local_relative_position_bias = None
         self.is_salience_gated_additive = True
+        self.uses_pre_head_features = False
+
+        # 可选在线因果录音偏移校准（默认关闭以 100% 保持旧 V2 检查点与 state_dict 行为不变）
+        sess_cfg = (
+            dict(cfg.get("session_calibration"))
+            if isinstance(cfg.get("session_calibration"), dict)
+            else {}
+        )
+        self.session_calibration_enabled = bool(sess_cfg.get("enabled", False))
+        self.session_calibration_m0 = float(sess_cfg.get("shrinkage_m0", 50.0))
+        self.session_calibration_lag_gap = int(sess_cfg.get("lag_gap", 2))
+        self.session_calibration_alpha = float(sess_cfg.get("alpha", 1.0))
 
         self.gate_proj = nn.Linear(self.dimension, self.heads, bias=True)
         self.value_proj = nn.Linear(
@@ -1349,6 +1361,39 @@ class SalienceGatedAdditiveV2Encoder(nn.Module):
             raise ValueError("text_cone_axis 范数过小，无法归一化。")
         self.text_cone_axis.copy_(vec / norm)
         self.text_cone_axis_ready.fill_(True)
+
+    @torch.no_grad()
+    def calibrate_stage1_features(
+        self,
+        z_raw: torch.Tensor,
+        h_pre_raw: torch.Tensor | None = None,
+        h_bins_proj_raw: torch.Tensor | None = None,
+        *,
+        recording_ids=None,
+        subject_indices=None,
+        onset_seconds=None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """对冻结 Stage-1 嵌入 z 施加在线因果录音偏移校准，返回 (z_cal, None)。"""
+        del h_pre_raw, h_bins_proj_raw
+        if self.session_calibration_enabled:
+            mu_z = (
+                self.clean_input_mean.to(device=z_raw.device)
+                if bool(self.clean_input_mean_ready.item())
+                else z_raw.float().mean(dim=0)
+            )
+            z_cal = apply_causal_session_calibration(
+                z_raw,
+                recording_ids=recording_ids,
+                subject_indices=subject_indices,
+                onset_seconds=onset_seconds,
+                train_mean=mu_z,
+                shrinkage_m0=self.session_calibration_m0,
+                lag_gap=self.session_calibration_lag_gap,
+                alpha=self.session_calibration_alpha,
+                renormalize_unit_sphere=True,
+            )
+            return z_cal, None
+        return F.normalize(z_raw, dim=-1), None
 
     def _compute_signed_weight_table_from(
         self,
@@ -2997,7 +3042,18 @@ def build_context_encoder(dimension: int, config: dict | None = None) -> nn.Modu
         "op3a_v2",
     }:
         return SignedDeCollapseAdditiveEncoder(dimension, cfg)
+    if arch in {
+        "signed_fir_lru_additive",
+        "fir_lru_additive",
+        "arma_unary_additive",
+    }:
+        from braindecoding.models.fir_lru_context_encoder import (
+            SignedFirLruAdditiveEncoder,
+        )
+
+        return SignedFirLruAdditiveEncoder(dimension, cfg)
     raise ValueError(
         f"不支持的 model.transformer.architecture={arch!r}，"
-        "可选：'standard' | 'salience_gated_additive' | 'salience_gated_additive_v2' | 'signed_decollapse_additive'。"
+        "可选：'standard' | 'salience_gated_additive' | 'salience_gated_additive_v2' | "
+        "'signed_decollapse_additive' | 'signed_fir_lru_additive'。"
     )

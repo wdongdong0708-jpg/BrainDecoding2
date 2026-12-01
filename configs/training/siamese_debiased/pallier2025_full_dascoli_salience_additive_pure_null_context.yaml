@@ -1,0 +1,10 @@
+# Pallier2025 全量法语 MEG（协议 B / R0：对齐 d'Ascoli 3.0s + 80/10/10，PlanB V1 纯零空间验证）
+# eta_train=0.0 + lambda_null=60.0，严格单变量对比 B4_V1_NoShift 与 B4_OursV1_Ch2。
+extends: ./pallier2025_full_dascoli_salience_additive_context.yaml
+
+siamese_debiased:
+  enabled: true
+  debias_mode: null_space
+  eta_0: 0.0
+  eta_train: 0.0
+  lambda_null: 60.0

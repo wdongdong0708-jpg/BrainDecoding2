@@ -153,9 +153,39 @@ def _extract_ckpt_preprocess_sig(
     )
 
 
+def _extract_ckpt_context_grouping(
+    ckpt_obj: Mapping[str, Any],
+    base_dataset_cfg: Mapping[str, Any],
+) -> tuple[str, int]:
+    """提取检查点绑定的上下文分组模式与块大小（用于区分 sentence 与 R3b recording_chunk）。"""
+    ds_sub = (
+        ckpt_obj.get("config", {}).get("dataset", {})
+        if isinstance(ckpt_obj.get("config"), dict)
+        else {}
+    )
+    mode = str(
+        ds_sub.get(
+            "context_grouping_mode",
+            base_dataset_cfg.get("context_grouping_mode", "sentence"),
+        )
+        or "sentence"
+    ).strip().lower()
+    chunk_words = int(
+        ds_sub.get(
+            "recording_chunk_words",
+            ds_sub.get(
+                "max_context_words",
+                base_dataset_cfg.get("recording_chunk_words", 128),
+            ),
+        )
+    )
+    return (mode, chunk_words)
+
+
 def _apply_preprocess_sig(
     cfg: Mapping[str, Any],
     sig: tuple[float, float, float, float, str, float, int, float],
+    context_grouping: tuple[str, int] | None = None,
 ) -> dict[str, Any]:
     out = dict(cfg)
     ds_cfg = dict(cfg["dataset"])
@@ -167,6 +197,9 @@ def _apply_preprocess_sig(
     ds_cfg["causal_highpass_hz"] = sig[5]
     ds_cfg["causal_highpass_order"] = sig[6]
     ds_cfg["clamp"] = sig[7]
+    if context_grouping is not None:
+        ds_cfg["context_grouping_mode"] = str(context_grouping[0])
+        ds_cfg["recording_chunk_words"] = int(context_grouping[1])
     out["dataset"] = ds_cfg
     return out
 
@@ -626,18 +659,23 @@ def run_dascoli_comparison_evaluation(
     tc_eval["preserve_complete_groups"] = True
 
     eval_bundles_by_sig: dict[
-        tuple[float, float, float, float, str, float, int, float],
+        tuple[
+            tuple[float, float, float, float, str, float, int, float],
+            tuple[str, int],
+        ],
         dict[str, Any],
     ] = {}
 
     def _get_eval_bundle(
         sig: tuple[float, float, float, float, str, float, int, float],
         *,
+        context_grouping: tuple[str, int] = ("sentence", 128),
         prebuilt_clean_ds: WordWindowDataset | None = None,
     ) -> dict[str, Any]:
-        if sig in eval_bundles_by_sig:
-            return eval_bundles_by_sig[sig]
-        sig_cfg = _apply_preprocess_sig(cfg, sig)
+        cache_key = (sig, context_grouping)
+        if cache_key in eval_bundles_by_sig:
+            return eval_bundles_by_sig[cache_key]
+        sig_cfg = _apply_preprocess_sig(cfg, sig, context_grouping=context_grouping)
         clean_ds = (
             prebuilt_clean_ds
             if prebuilt_clean_ds is not None
@@ -693,10 +731,15 @@ def run_dascoli_comparison_evaluation(
             "shifted_loaders": shifted_loaders,
             "spliced_bundle": spliced_bundle,
         }
-        eval_bundles_by_sig[sig] = bundle
+        eval_bundles_by_sig[cache_key] = bundle
         return bundle
 
-    _get_eval_bundle(first_sig, prebuilt_clean_ds=base_eval_ds)
+    first_ctx_grouping = _extract_ckpt_context_grouping(first_ckpt, cfg["dataset"])
+    _get_eval_bundle(
+        first_sig,
+        context_grouping=first_ctx_grouping,
+        prebuilt_clean_ds=(base_eval_ds if first_ctx_grouping[0] == "sentence" else None),
+    )
 
     models_report: dict[str, Any] = {}
     summary_rows: list[dict[str, Any]] = []
@@ -704,12 +747,13 @@ def run_dascoli_comparison_evaluation(
     for label, ckpt_path in model_specs:
         ckpt = load_checkpoint(ckpt_path, map_location="cpu")
         ckpt_sig = _extract_ckpt_preprocess_sig(ckpt, cfg["dataset"])
+        ckpt_ctx_grouping = _extract_ckpt_context_grouping(ckpt, cfg["dataset"])
         if not np.isclose(ckpt_sig[0], first_sig[0], atol=1e-4):
             raise ValueError(
                 f"检查点 {label} 的 window_seconds={ckpt_sig[0]} 与首个检查点 "
                 f"{first_sig[0]} 不一致，请按协议分开评估。"
             )
-        bundle = _get_eval_bundle(ckpt_sig)
+        bundle = _get_eval_bundle(ckpt_sig, context_grouping=ckpt_ctx_grouping)
         clean_ds = bundle["clean_ds"]
 
         model_cfg = ckpt.get("model_config") or (ckpt.get("config") or {}).get("model")

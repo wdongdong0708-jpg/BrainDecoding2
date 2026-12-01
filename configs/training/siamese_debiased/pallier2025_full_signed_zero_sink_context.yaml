@@ -1,0 +1,28 @@
+# Pallier2025 全量法语 MEG（协议 A / R1：有符号定分母零汇核 + 独立文本锥轴锁，同规模 16x32，NoShift 快车道）
+# 严格单变量替换 V1 非负 softmax 核为正负双分支定分母零汇核，原生支持负权重去 lag-1..3 重叠漂移与零边界重归一化。
+extends: ./pallier2025_full_salience_additive_context.yaml
+
+model:
+  transformer:
+    architecture: salience_gated_additive_v2
+    heads: 16
+    head_dimension: 32
+    max_relative_distance: 24
+    residual_max_norm: 0.65
+    attention_dropout: 0.1
+    horizon_conditioned: false
+    neighbor_swiglu: false
+    session_calibration:
+      enabled: false
+
+training:
+  decoupled_weight_decay: true
+
+siamese_debiased:
+  enabled: false
+  debias_mode: null_space
+  eta_0: 0.0
+  eta_train: 0.0
+  lambda_null: 60.0
+  preextract_frozen_cnn: true
+  cache_preextracted_to_disk: true

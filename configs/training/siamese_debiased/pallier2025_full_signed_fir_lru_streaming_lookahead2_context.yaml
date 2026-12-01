@@ -1,0 +1,9 @@
+# Pallier2025 全量法语 MEG（协议 A / 流式定稿版：近邻 FIR [-3, +2] + 单向因果复数对角 LRU (-inf, -4]）
+# 严格对齐 Rolling-K2 最多前瞻 r=2 个后续词窗的在线流式视野（零未来第 +3 词及以后信息泄漏）。
+extends: ./pallier2025_full_signed_fir_lru_donor_spliced_context.yaml
+
+model:
+  transformer:
+    fir_left_radius: 3
+    fir_right_radius: 2
+    bidirectional_lru: false

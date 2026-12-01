@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 from torch.nn import functional as F
 
@@ -69,6 +70,10 @@ from braindecoding.training.debiased_preextraction import (
     _preextracted_cache_path,
     preextract_frozen_cnn_features,
     refresh_preextracted_train_features,
+)
+from braindecoding.training.donor_splicing_augmentation import (
+    TrainTimeDonorSplicer,
+    resolve_donor_splicing_config,
 )
 from braindecoding.training.word_encoder_training import (
     _wrap_progress,
@@ -261,6 +266,37 @@ def train_one_epoch_siamese_debiased(
     shift_sample_generator = torch.Generator(device="cpu")
     shift_sample_generator.manual_seed(seed * 1_000_039 + int(epoch_index) + 307)
 
+    donor_splicing_spec = resolve_donor_splicing_config(training_config)
+    donor_splicer: TrainTimeDonorSplicer | None = None
+    donor_splicing_rng: np.random.Generator | None = None
+    donor_splicing_replaced_tokens = 0
+    donor_splicing_selected_group_tokens = 0
+    if donor_splicing_spec["enabled"]:
+        splicer_key = (
+            donor_splicing_spec["group_probability"],
+            donor_splicing_spec["token_probability"],
+            donor_splicing_spec["min_gap_seconds"],
+            donor_splicing_spec["allow_cross_subject"],
+            donor_splicing_spec["neighbor_radius"],
+            donor_splicing_spec["max_retries"],
+        )
+        cached_key = preextracted_cache.get("_donor_splicer_key")
+        cached_splicer = preextracted_cache.get("_donor_splicer")
+        if cached_splicer is not None and cached_key == splicer_key:
+            donor_splicer = cached_splicer
+        else:
+            donor_splicer = TrainTimeDonorSplicer.from_train_meta(
+                train_meta, donor_splicing_spec
+            )
+            preextracted_cache["_donor_splicer_key"] = splicer_key
+            preextracted_cache["_donor_splicer"] = donor_splicer
+        donor_splicing_rng = np.random.default_rng(
+            seed * 1_000_081 + int(epoch_index) + 409
+        )
+        sentence_indices_cpu_all = sentence_indices_all.detach().cpu().numpy()
+    else:
+        sentence_indices_cpu_all = None
+
     prefix_revision_enabled = bool(
         getattr(model, "prefix_revision_enabled", False)
     )
@@ -448,14 +484,31 @@ def train_one_epoch_siamese_debiased(
                 shifted_self_batches = None
             else:
                 padded_plan = None
-                clean_z_batch = train_clean_z[idx_tensor]
+                if (
+                    donor_splicer is not None
+                    and donor_splicing_rng is not None
+                    and sentence_indices_cpu_all is not None
+                ):
+                    spliced_np, n_rep, n_sel = donor_splicer.splice_batch_indices(
+                        batch_indices,
+                        sentence_indices_cpu_all[batch_indices],
+                        donor_splicing_rng,
+                    )
+                    donor_splicing_replaced_tokens += int(n_rep)
+                    donor_splicing_selected_group_tokens += int(n_sel)
+                    clean_idx_tensor = torch.as_tensor(
+                        spliced_np, device=device, dtype=torch.long
+                    )
+                else:
+                    clean_idx_tensor = idx_tensor
+                clean_z_batch = train_clean_z[clean_idx_tensor]
                 shifted_z_batches = (
                     [train_shifted_z[k][idx_tensor] for k in chosen_keys]
                     if siamese_enabled
                     else None
                 )
                 clean_self_batch = (
-                    train_clean_self[idx_tensor]
+                    train_clean_self[clean_idx_tensor]
                     if train_clean_self is not None
                     else None
                 )
@@ -1231,6 +1284,13 @@ def train_one_epoch_siamese_debiased(
         if siamese_enabled
         else 0.0,
         "total_loss": float(total_loss_sum / denom),
+        "donor_splicing": {
+            "enabled": bool(donor_splicing_spec["enabled"]),
+            "group_probability": float(donor_splicing_spec["group_probability"]),
+            "replaced_tokens": int(donor_splicing_replaced_tokens),
+            "selected_group_tokens": int(donor_splicing_selected_group_tokens),
+            "replaced_rate": float(donor_splicing_replaced_tokens / denom),
+        },
         "prefix_revision": {
             "enabled": prefix_revision_enabled,
             "supervision_count": int(revision_supervision_count),

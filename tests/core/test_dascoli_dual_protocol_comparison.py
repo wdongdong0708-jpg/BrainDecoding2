@@ -775,8 +775,11 @@ def test_train_pallier_notebook_stage_e_contracts():
     for cid in expected_ids:
         assert cid in cells_by_id, f"缺少 Stage E cell: {cid}"
 
-    # 统一评估单元格必须是整个 Notebook 的最后一个 Cell
-    assert nb["cells"][-1].get("id") == "pal-e5-eval-all-n58"
+    # Stage E 内部顺序必须严格递增，统一评估单元格位于 Stage E 末尾
+    stage_e_indices = [
+        idx for idx, c in enumerate(nb["cells"]) if c.get("id") in set(expected_ids)
+    ]
+    assert [nb["cells"][i].get("id") for i in stage_e_indices] == expected_ids
 
     for cid in expected_ids[1:]:
         src = "".join(cells_by_id[cid]["source"])

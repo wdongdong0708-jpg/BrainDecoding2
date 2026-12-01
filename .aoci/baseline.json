@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-10-17T17:42:27Z",
-  "updated_at": "2026-11-30T08:23:18Z",
+  "updated_at": "2026-11-30T14:21:06Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -29,9 +29,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "986b567f9a24b0c09c168eab5b40a4b121e7a3d8aab482ca030eb9ec2ddcabf3",
-      "size": 47770,
-      "normalized_sha256": "986b567f9a24b0c09c168eab5b40a4b121e7a3d8aab482ca030eb9ec2ddcabf3"
+      "sha256": "796be65c6fcc14f746394e16709d54d6c91168f2936f251f8a1b9f43bf12bfe1",
+      "size": 49123,
+      "normalized_sha256": "796be65c6fcc14f746394e16709d54d6c91168f2936f251f8a1b9f43bf12bfe1"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -143,9 +143,9 @@
     },
     "braindecoding/data/word_window_dataset.py": {
       "role": "index",
-      "sha256": "19b6650e3e87560c4c8d6d3af3fa3972db18b9486af18449ba68b1fc8152feb0",
-      "size": 60561,
-      "normalized_sha256": "19b6650e3e87560c4c8d6d3af3fa3972db18b9486af18449ba68b1fc8152feb0"
+      "sha256": "377950d314bcf20abe8689a510cb51766edda003c823db14e0ad3da32845bef3",
+      "size": 64465,
+      "normalized_sha256": "377950d314bcf20abe8689a510cb51766edda003c823db14e0ad3da32845bef3"
     },
     "braindecoding/decoding/__init__.py": {
       "role": "index",
@@ -209,9 +209,9 @@
     },
     "braindecoding/evaluation/dascoli_comparison_evaluation.py": {
       "role": "index",
-      "sha256": "ca093ac16c333079728ede5326eb5761dfa432aef850f0fd95952d1ffda1fe8f",
-      "size": 52411,
-      "normalized_sha256": "ca093ac16c333079728ede5326eb5761dfa432aef850f0fd95952d1ffda1fe8f"
+      "sha256": "6f90be17f7a1eb050214bd79ce48949551643671df8c917cbc284a2579351433",
+      "size": 54042,
+      "normalized_sha256": "6f90be17f7a1eb050214bd79ce48949551643671df8c917cbc284a2579351433"
     },
     "braindecoding/evaluation/duration_shortcut_diagnostics.py": {
       "role": "index",
@@ -377,9 +377,9 @@
     },
     "braindecoding/models/__init__.py": {
       "role": "index",
-      "sha256": "93b8cb4238c19feb5131a65604d66a3a4519deebeb7516f1971d890f79f3c200",
-      "size": 2576,
-      "normalized_sha256": "93b8cb4238c19feb5131a65604d66a3a4519deebeb7516f1971d890f79f3c200"
+      "sha256": "62d9c2b73c133abca067a2a6c485e4ab0bf8e0567df29773512746cc09dada16",
+      "size": 2705,
+      "normalized_sha256": "62d9c2b73c133abca067a2a6c485e4ab0bf8e0567df29773512746cc09dada16"
     },
     "braindecoding/models/brain_encoder.py": {
       "role": "index",
@@ -399,6 +399,12 @@
       "size": 41023,
       "normalized_sha256": "a0ff01ba94e637b1960099a85c0c2f3592343238321eeec43df80f8446ccb8ef"
     },
+    "braindecoding/models/fir_lru_context_encoder.py": {
+      "role": "index",
+      "sha256": "486c283805e05dd5dc64e702a974b96cd1820d4d8239f0fa991a2a1ebd4f0e71",
+      "size": 32633,
+      "normalized_sha256": "486c283805e05dd5dc64e702a974b96cd1820d4d8239f0fa991a2a1ebd4f0e71"
+    },
     "braindecoding/models/spatial.py": {
       "role": "index",
       "sha256": "3cf2f276a7b70a86ad7da8e5a7fadd8935d672592744d586f6d2f5c8ffcc3ca1",
@@ -407,15 +413,15 @@
     },
     "braindecoding/models/transformer.py": {
       "role": "index",
-      "sha256": "b4ff4187549c6b669fa0b72ec1de5f76523fe9d4364573a65b87d0aeb9cfa68a",
-      "size": 133422,
-      "normalized_sha256": "3d07c287a5916b2e45609804afa7daaa01e4cb3fba64835ac2dfa756417fd5ad"
+      "sha256": "6bd91ddf631305b3a16f6482b31c92cfc129be2e68c16e5c0b175666dd5a51b3",
+      "size": 135753,
+      "normalized_sha256": "0c1ffea766bef3a427701da014deda0d9f4916e6611a3fec8627b8fcfd7dbf29"
     },
     "braindecoding/optimizers.py": {
       "role": "index",
-      "sha256": "1d241efae6f5207965424ead0e37d449c7b0d5660ef66bb50b9b624c0942ce50",
-      "size": 9007,
-      "normalized_sha256": "1d241efae6f5207965424ead0e37d449c7b0d5660ef66bb50b9b624c0942ce50"
+      "sha256": "8efa4fd325a69a294364bb30b86571400ff64ed0753c77cdeae647fe858c6e82",
+      "size": 9063,
+      "normalized_sha256": "8efa4fd325a69a294364bb30b86571400ff64ed0753c77cdeae647fe858c6e82"
     },
     "braindecoding/protocols.py": {
       "role": "index",
@@ -519,6 +525,12 @@
       "size": 64182,
       "normalized_sha256": "8289beb8548d303c126b001ff9f65d1af3f92f4ed0555dd42a2912821e49976e"
     },
+    "braindecoding/training/donor_splicing_augmentation.py": {
+      "role": "index",
+      "sha256": "d84be0c4c3235c70f65cd41541eec350429e9a189cf5c0c21d543269ff6b702d",
+      "size": 10259,
+      "normalized_sha256": "d84be0c4c3235c70f65cd41541eec350429e9a189cf5c0c21d543269ff6b702d"
+    },
     "braindecoding/training/environment_preflight.py": {
       "role": "index",
       "sha256": "9526d2e42ca9804f0e63903dfab9d3aabbca1c5aa3550938fda8cbf7b83d7b31",
@@ -563,9 +575,9 @@
     },
     "braindecoding/training/siamese_debiased_training.py": {
       "role": "index",
-      "sha256": "838eee09a271dbbc8e8d354c408ad42f45a82f673336f04d0e3a9ce46f511c3c",
-      "size": 57940,
-      "normalized_sha256": "838eee09a271dbbc8e8d354c408ad42f45a82f673336f04d0e3a9ce46f511c3c"
+      "sha256": "16ab706f2aa99b5d7ce9ee18987a9babc9bf70254f1f83db4afd5e645ddc52e2",
+      "size": 60739,
+      "normalized_sha256": "16ab706f2aa99b5d7ce9ee18987a9babc9bf70254f1f83db4afd5e645ddc52e2"
     },
     "braindecoding/training/synthetic_timing_control.py": {
       "role": "index",
@@ -1216,9 +1228,9 @@
     },
     "scripts/colab/train_pallier.ipynb": {
       "role": "index",
-      "sha256": "cb936353a3294b2d4d244c5bd4ac4617844939cfc7562ea3f84a240c18af4780",
-      "size": 42856,
-      "normalized_sha256": "cb936353a3294b2d4d244c5bd4ac4617844939cfc7562ea3f84a240c18af4780"
+      "sha256": "805360e12e40dfaab7eb0f33c1595fdf603aee6d0d247996554efffd125352bb",
+      "size": 66710,
+      "normalized_sha256": "805360e12e40dfaab7eb0f33c1595fdf603aee6d0d247996554efffd125352bb"
     },
     "scripts/colab_setup.py": {
       "role": "index",

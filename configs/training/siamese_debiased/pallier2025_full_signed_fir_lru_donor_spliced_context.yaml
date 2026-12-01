@@ -1,0 +1,13 @@
+# Pallier2025 全量法语 MEG（协议 A / R4b：R4a + 训练期同词零重叠供体拼接增广 Train-Time SpSW）
+# 在冻结 Stage-1 缓存上以 40% 组概率将句内词替换为 >=10s 外或跨被试的真实同词嵌入，根治重叠捷径与重复句过拟合。
+extends: ./pallier2025_full_signed_fir_lru_hybrid_vocab_context.yaml
+
+training:
+  donor_splicing:
+    enabled: true
+    group_probability: 0.40
+    token_probability: 1.0
+    min_gap_seconds: 10.0
+    allow_cross_subject: true
+    neighbor_radius: 2
+    max_retries: 8
