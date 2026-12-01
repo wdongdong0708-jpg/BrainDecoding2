@@ -526,6 +526,8 @@ def test_train_pallier_notebook_stage_f_contracts(monkeypatch, tmp_path):
         assert src.startswith("%%shell\n"), cid
         assert "PYTHONUNBUFFERED=1" in src, cid
         assert "MyDrive/BrainDecoding_v2/scratch_runs" in src, cid
+        if cid != "pal-f6-eval-stage2-ladder-n58":
+            assert "BRAINDECODING_PREEXTRACTED_DIR=/content/drive/MyDrive/BrainDecoding_v2/preextracted_cache" in src, cid
         for rel_yaml in re.findall(r"configs/training/siamese_debiased/[A-Za-z0-9_]+\.yaml", src):
             yaml_refs.add(rel_yaml)
             full_path = PROJECT_ROOT / rel_yaml
@@ -545,3 +547,337 @@ def test_train_pallier_notebook_stage_f_contracts(monkeypatch, tmp_path):
         "A_StreamR2",
     ):
         assert expected_tok in eval_src, expected_tok
+
+
+def test_resolve_amp_dtype_auto_fallback_on_non_bf16_gpu(monkeypatch):
+    import braindecoding.training.word_encoder_training as wet
+
+    monkeypatch.setattr(wet, "_BF16_FALLBACK_WARNED", False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: (7, 5))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *a, **kw: "Tesla T4")
+    assert wet.resolve_amp_dtype({"precision": "bf16-mixed"}) == torch.float16
+    assert wet.resolve_amp_dtype(torch.bfloat16) == torch.float16
+    assert wet.resolve_amp_dtype({"precision": "bf16-mixed"}, allow_bf16_fallback=False) == torch.bfloat16
+    assert wet.resolve_amp_dtype({"precision": "fp32"}) == torch.float32
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: (8, 9))
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda *a, **kw: True)
+    assert wet.resolve_amp_dtype({"precision": "bf16-mixed"}) == torch.bfloat16
+
+
+def test_spatial_single_subject_eval_fast_path_matches_bmm():
+    from braindecoding.models.spatial import SpatialChannelMerger, SubjectLinear
+
+    torch.manual_seed(7)
+    pos = torch.rand(12, 2)
+    merger = SpatialChannelMerger(
+        pos,
+        output_channels=10,
+        position_dimension=8,
+        subject_count=5,
+        per_subject=True,
+        dropout_radius=0.0,
+    ).eval()
+    subj_lin = SubjectLinear(5, 10, output_channels=16, bias=True, initialization="normal").eval()
+
+    x = torch.randn(16, 12, 25)
+    s_uniform = torch.full((16,), 3, dtype=torch.long)
+    # 对比单被试 eval 快路径与逐样本 bmm 路径（通过附加 1 个不同被试样本触发通用 bmm 路径）
+    x_mixed = torch.cat([x, x[:1]], dim=0)
+    s_mixed = torch.cat([s_uniform, torch.tensor([1], dtype=torch.long)], dim=0)
+
+    with torch.no_grad():
+        m_fast = merger(x, s_uniform)
+        m_bmm = merger(x_mixed, s_mixed)[:16]
+        assert torch.allclose(m_fast, m_bmm, atol=1e-5)
+
+        l_fast = subj_lin(m_fast, s_uniform)
+        l_bmm = subj_lin(m_mixed := merger(x_mixed, s_mixed), s_mixed)[:16]
+        assert torch.allclose(l_fast, l_bmm, atol=1e-5)
+
+
+def test_recording_grouped_fast_preextraction_matches_read_meg_and_reuses_r2_cache(
+    monkeypatch, tmp_path
+):
+    import json
+    import pandas as pd
+
+    from braindecoding.data.text_embeddings import save_text_embedding_cache
+    from braindecoding.data.word_window_dataset import WordWindowDataset
+    from braindecoding.training.debiased_preextraction import (
+        _extract_word_window_dataset_multi_shift_fast,
+        preextract_frozen_cnn_features,
+    )
+
+    meg_dir = tmp_path / "meg_50hz"
+    meg_dir.mkdir(parents=True)
+    n_ch, sr_hz, rec_len = 8, 50.0, 2000
+    rng = np.random.default_rng(42)
+    ch_names = [f"MEG{i:04d}" for i in range(n_ch)]
+    sensor_xyz = rng.normal(size=(n_ch, 3)).astype(np.float32).tolist()
+    vocab = ["le", "petit", "prince", "dit"]
+    dim = 32
+    emb_mat = rng.normal(size=(len(vocab), dim)).astype(np.float32)
+    emb_mat /= np.linalg.norm(emb_mat, axis=1, keepdims=True)
+    text_cfg = {
+        "model_name": "unit-test",
+        "layer_fraction": 0.5,
+        "token_aggregation": "mean",
+        "embedding_dimension": dim,
+        "word_normalization": "canonical_standard_word",
+    }
+    text_npz = tmp_path / "embeddings.npz"
+    save_text_embedding_cache(text_npz, vocab, emb_mat, text_cfg)
+
+    rows = []
+    ev_id = 0
+    for s_idx, subj in enumerate(["sub-01", "sub-02"]):
+        for run_i, split_name in ((1, "train"), (2, "train"), (3, "val")):
+            rec_id = f"{subj}_run-{run_i:02d}"
+            rel = f"{subj}/{rec_id}.npy"
+            sig_path = meg_dir / rel
+            sig_path.parent.mkdir(parents=True, exist_ok=True)
+            sig = rng.normal(size=(n_ch, rec_len)).astype(np.float32)
+            np.save(sig_path, sig)
+            sig_path.with_suffix(".json").write_text(
+                json.dumps(
+                    {
+                        "recording_id": rec_id,
+                        "output_sampling_rate_hz": sr_hz,
+                        "source_sampling_rate_hz": sr_hz,
+                        "source_first_samp": 0,
+                        "dtype": "float32",
+                        "channel_count": n_ch,
+                        "channel_names": ch_names,
+                        "sensor_xyz": sensor_xyz,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for k in range(18):
+                rows.append(
+                    {
+                        "事件编号": f"ev-{ev_id}",
+                        "受试者": subj,
+                        "记录编号": rec_id,
+                        "运行编号": f"run-{run_i:02d}",
+                        "记录内序号": k,
+                        "上下文编号": f"{rec_id}:s{k // 6}",
+                        "开始时间": 1.0 + k * 0.6,
+                        "结束时间": 1.3 + k * 0.6,
+                        "词": vocab[k % len(vocab)],
+                        "标准词": vocab[k % len(vocab)],
+                        "数据划分": split_name,
+                        "划分单元": f"{rec_id}",
+                        "材料编号": f"mat-{run_i:02d}",
+                        "排除原因": "",
+                        "是否可训练": True,
+                        "信号相对路径": rel,
+                    }
+                )
+                ev_id += 1
+
+    full_df = pd.DataFrame(rows)
+    train_df = full_df[full_df["数据划分"] == "train"].reset_index(drop=True)
+    val_df = full_df[full_df["数据划分"] == "val"].reset_index(drop=True)
+
+    def _make_ds(df_part, *, highpass_mode="moving_average"):
+        return WordWindowDataset(
+            df_part,
+            meg_cache_dir=meg_dir,
+            text_embedding_path=text_npz,
+            text_embedding_config=text_cfg,
+            dataset_config={
+                "subjects": ["sub-01", "sub-02"],
+                "window_seconds": 1.0,
+                "window_start_offset_seconds": 0.0,
+                "baseline_seconds": 0.5,
+                "clamp": 5.0,
+                "target_sampling_rate_hz": sr_hz,
+                "causal_highpass_mode": highpass_mode,
+                "causal_highpass_hz": 0.5 if highpass_mode == "butterworth_iir" else 0.0,
+                "causal_highpass_order": 2,
+                "preroll_seconds": 15.0,
+            },
+            preroll_source_table=train_df,
+        )
+
+    train_ds = _make_ds(train_df)
+    val_ds = _make_ds(val_df)
+
+    torch.manual_seed(0)
+    def _build_stage2_model(sess_cal: bool):
+        return build_brain_embedding_model(
+            channel_count=n_ch,
+            channel_positions=train_ds.channel_positions,
+            subject_count=2,
+            config={
+                "embedding_dimension": dim,
+                "use_transformer": True,
+                "context_mode": "grouped",
+                "conv": {
+                    "hidden": 16,
+                    "depth": 2,
+                    "initial_linear": 16,
+                    "merger_channels": 8,
+                    "merger_position_dimension": 8,
+                },
+                "transformer": {
+                    "architecture": "signed_fir_lru_additive",
+                    "heads": 4,
+                    "head_dimension": 8,
+                    "fir_left_radius": 2,
+                    "fir_right_radius": 2,
+                    "lru_state_dim": 8,
+                    "session_calibration": {"enabled": sess_cal, "shrinkage_m0": 50.0, "lag_gap": 2, "alpha": 1.0},
+                },
+            },
+        )
+
+    m_r1 = _build_stage2_model(sess_cal=False).eval()
+    m_r2 = _build_stage2_model(sess_cal=True).eval()
+    m_r2.brain_encoder.load_state_dict(m_r1.brain_encoder.state_dict())
+
+    # 1. 验证多错位极速录音路径与逐事件 read_meg (Clean 0s + Pre-Roll -5s + Circular -5s) 严格一致
+    fast_preroll, _, _ = _extract_word_window_dataset_multi_shift_fast(
+        m_r1,
+        train_ds,
+        shifts=(0.0, -5.0),
+        device=torch.device("cpu"),
+        batch_size=11,
+        amp=False,
+        shift_mode="preroll",
+        preroll_seconds=15.0,
+        show_progress=False,
+        store_dtype=torch.float32,
+    )
+    for sh_sec in (0.0, -5.0):
+        train_ds.shift_mode = "preroll"
+        train_ds.temporal_shift_seconds = sh_sec
+        train_ds.temporal_shift_samples = int(round(sh_sec * sr_hz))
+        if sh_sec < 0.0:
+            train_ds.ensure_preroll_buffers(sh_sec, shift_mode="preroll", preroll_seconds=15.0)
+        ref_x = torch.stack([torch.from_numpy(train_ds.read_meg(i)) for i in range(len(train_ds))], dim=0)
+        with torch.inference_mode():
+            ref_z = F.normalize(m_r1.brain_encoder(ref_x, train_ds._subject_index_tensors), dim=-1)
+        assert torch.allclose(fast_preroll[sh_sec], ref_z, atol=1e-5), f"shift={sh_sec}"
+
+    fast_circ, _, _ = _extract_word_window_dataset_multi_shift_fast(
+        m_r1,
+        train_ds,
+        shifts=(-5.0,),
+        device=torch.device("cpu"),
+        batch_size=13,
+        amp=False,
+        shift_mode="deterministic_circular",
+        show_progress=False,
+        store_dtype=torch.float32,
+    )
+    train_ds.shift_mode = "deterministic_circular"
+    train_ds.temporal_shift_seconds = -5.0
+    train_ds.temporal_shift_samples = int(round(-5.0 * sr_hz))
+    ref_x_c = torch.stack([torch.from_numpy(train_ds.read_meg(i)) for i in range(len(train_ds))], dim=0)
+    with torch.inference_mode():
+        ref_z_c = F.normalize(m_r1.brain_encoder(ref_x_c, train_ds._subject_index_tensors), dim=-1)
+    assert torch.allclose(fast_circ[-5.0], ref_z_c, atol=1e-5)
+
+    # 重置 shift
+    train_ds.temporal_shift_seconds = 0.0
+    train_ds.temporal_shift_samples = 0
+
+    # 2. 验证 BRAINDECODING_PREEXTRACTED_DIR 重定向 + R1 -> R2 零重跑 CNN 复用
+    override_dir = tmp_path / "drive_preextracted"
+    monkeypatch.setenv("BRAINDECODING_PREEXTRACTED_DIR", str(override_dir))
+
+    b_r1 = preextract_frozen_cnn_features(
+        m_r1,
+        train_ds,
+        val_ds,
+        dataset="pallier2025_full",
+        subset_tag="test-n02",
+        word_ckpt_sha256="deadbeef1234",
+        window_seconds=1.0,
+        shift_seconds=(),
+        device=torch.device("cpu"),
+        batch_size=16,
+        amp=False,
+        cache_to_disk=True,
+        show_progress=False,
+    )
+    assert b_r1["cache_file"] is not None
+    assert str(b_r1["cache_file"]).startswith(str(override_dir))
+
+    # 给 m_r2.brain_encoder 挂调用计数器，断言 R2 复用 R1 原始 Clean 0s 缓存时 CNN 调用次数严格为 0
+    cnn_calls = {"n": 0}
+    orig_fwd = m_r2.brain_encoder.forward
+
+    def _counting_fwd(*args, **kwargs):
+        cnn_calls["n"] += 1
+        return orig_fwd(*args, **kwargs)
+
+    monkeypatch.setattr(m_r2.brain_encoder, "forward", _counting_fwd)
+    b_r2 = preextract_frozen_cnn_features(
+        m_r2,
+        train_ds,
+        val_ds,
+        dataset="pallier2025_full",
+        subset_tag="test-n02",
+        word_ckpt_sha256="deadbeef1234",
+        window_seconds=1.0,
+        shift_seconds=(),
+        device=torch.device("cpu"),
+        batch_size=16,
+        amp=False,
+        cache_to_disk=True,
+        show_progress=False,
+    )
+    assert cnn_calls["n"] == 0, "R2 应直接复用 R1 的 Clean 0s 原始缓存而不重跑 Stage-1 CNN"
+    assert b_r2["session_calibrated"] is True
+    assert b_r2["train_clean_z"].shape == b_r1["train_clean_z"].shape
+
+    # 3. 反向顺序验证：在干净目录先跑 R2，再跑 R1 也必须零重跑 CNN
+    override_dir2 = tmp_path / "drive_preextracted_rev"
+    monkeypatch.setenv("BRAINDECODING_PREEXTRACTED_DIR", str(override_dir2))
+    m_r2_fresh = _build_stage2_model(sess_cal=True).eval()
+    m_r2_fresh.brain_encoder.load_state_dict(m_r1.brain_encoder.state_dict())
+    preextract_frozen_cnn_features(
+        m_r2_fresh,
+        train_ds,
+        val_ds,
+        dataset="pallier2025_full",
+        subset_tag="test-n02",
+        word_ckpt_sha256="cafebabe5678",
+        window_seconds=1.0,
+        shift_seconds=(),
+        device=torch.device("cpu"),
+        batch_size=16,
+        amp=False,
+        cache_to_disk=True,
+        show_progress=False,
+    )
+    cnn_calls_r1 = {"n": 0}
+    orig_fwd_r1 = m_r1.brain_encoder.forward
+
+    def _counting_fwd_r1(*args, **kwargs):
+        cnn_calls_r1["n"] += 1
+        return orig_fwd_r1(*args, **kwargs)
+
+    monkeypatch.setattr(m_r1.brain_encoder, "forward", _counting_fwd_r1)
+    b_r1_hit = preextract_frozen_cnn_features(
+        m_r1,
+        train_ds,
+        val_ds,
+        dataset="pallier2025_full",
+        subset_tag="test-n02",
+        word_ckpt_sha256="cafebabe5678",
+        window_seconds=1.0,
+        shift_seconds=(),
+        device=torch.device("cpu"),
+        batch_size=16,
+        amp=False,
+        cache_to_disk=True,
+        show_progress=False,
+    )
+    assert cnn_calls_r1["n"] == 0, "先跑 R2 后再跑 R1 也应直接命中原始 Clean 0s 缓存"
+    assert b_r1_hit["loaded_from_disk"] is True

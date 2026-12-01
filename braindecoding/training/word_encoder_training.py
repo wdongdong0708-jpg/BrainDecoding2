@@ -739,21 +739,75 @@ def three_state_internal_mask(group_indices):
     return local_context_internal_mask(group_indices, radius=1)
 
 
-def resolve_amp_dtype(config_or_dtype=None):
-    """解析混合精度训练/推理使用的 autocast dtype（默认 float16，支持 bf16-mixed）。"""
+_BF16_FALLBACK_WARNED = False
+
+
+def _cuda_supports_native_bf16() -> bool:
+    """检查当前 CUDA GPU 是否具备硬件原生 BF16 Tensor Core（Ampere/sm_80+）。
+
+    无 CUDA 环境返回 True 以保持纯 CPU 配置解析与单测语义不变；
+    在 T4（Turing/sm_75）等无原生 BF16 硬件的 GPU 上返回 False，
+    避免 PyTorch 触发慢速 BF16 软件模拟。
+    """
+    if not torch.cuda.is_available():
+        return True
+    try:
+        major, _ = torch.cuda.get_device_capability()
+        if int(major) < 8:
+            return False
+    except Exception:
+        pass
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())
+
+
+def resolve_amp_dtype(config_or_dtype=None, *, allow_bf16_fallback: bool = True):
+    """解析混合精度训练/推理使用的 autocast dtype（默认 float16，支持 bf16-mixed）。
+
+    当配置请求 ``bf16`` 但当前 CUDA GPU 不支持硬件原生 BF16（如 Colab Tesla T4）时，
+    自动降级为 ``torch.float16``（由调用方同步启用 ``GradScaler``），防止软件模拟导致 5~10x 降速。
+    """
+    global _BF16_FALLBACK_WARNED
     if isinstance(config_or_dtype, torch.dtype):
-        return config_or_dtype
-    raw = config_or_dtype
-    if isinstance(config_or_dtype, dict):
-        raw = config_or_dtype.get("amp_dtype", config_or_dtype.get("precision", "fp16"))
-    text = str(raw or "fp16").strip().lower()
-    if text in {"bf16", "bfloat16", "bf16-mixed", "bf16_mixed"}:
-        return torch.bfloat16
-    if text in {"fp16", "float16", "16", "16-mixed", "fp16-mixed", "fp16_mixed"}:
+        resolved = config_or_dtype
+    else:
+        raw = config_or_dtype
+        if isinstance(config_or_dtype, dict):
+            raw = config_or_dtype.get(
+                "amp_dtype", config_or_dtype.get("precision", "fp16")
+            )
+        text = str(raw or "fp16").strip().lower()
+        if text in {"bf16", "bfloat16", "bf16-mixed", "bf16_mixed"}:
+            resolved = torch.bfloat16
+        elif text in {"fp16", "float16", "16", "16-mixed", "fp16-mixed", "fp16_mixed"}:
+            resolved = torch.float16
+        elif text in {"fp32", "float32", "32", "32-true"}:
+            resolved = torch.float32
+        else:
+            raise ValueError(f"不支持的混合精度类型: {raw!r}")
+
+    if (
+        resolved == torch.bfloat16
+        and allow_bf16_fallback
+        and not _cuda_supports_native_bf16()
+    ):
+        if not _BF16_FALLBACK_WARNED:
+            _BF16_FALLBACK_WARNED = True
+            try:
+                gpu_name = torch.cuda.get_device_name(0)
+                cap = torch.cuda.get_device_capability(0)
+                cap_str = f"sm_{cap[0]}{cap[1]}"
+            except Exception:
+                gpu_name, cap_str = "CUDA GPU", "unknown"
+            print(
+                f" [AMP Auto-Fallback] 检测到 {gpu_name} ({cap_str}) 不支持硬件原生 BF16，"
+                "已自动切换为 FP16 混合精度（并自动启用 GradScaler）以启用 FP16 Tensor Core。",
+                flush=True,
+            )
         return torch.float16
-    if text in {"fp32", "float32", "32", "32-true"}:
-        return torch.float32
-    raise ValueError(f"不支持的混合精度类型: {raw!r}")
+    return resolved
 
 
 def train_one_epoch(

@@ -245,6 +245,14 @@ class SpatialChannelMerger(nn.Module):
             if len(self.coefficients) == 1:
                 scores = torch.einsum("od,cd->oc", self.coefficients[0], self.basis)
                 shared_across_batch = True
+            elif (
+                not self.training
+                and batch_size > 1
+                and bool((subject_indices == subject_indices[0]).all().item())
+            ):
+                s0 = int(subject_indices[0].item())
+                scores = torch.einsum("od,cd->oc", self.coefficients[s0], self.basis)
+                shared_across_batch = True
             else:
                 subject_scores = torch.einsum(
                     "sod,cd->soc", self.coefficients, self.basis
@@ -355,6 +363,16 @@ class SubjectLinear(nn.Module):
             output = torch.matmul(self.weights[0], features)
             if self.bias is not None:
                 output = output + self.bias[0].view(1, -1, 1)
+            return output
+        if (
+            not self.training
+            and len(features) > 1
+            and bool((subject_indices == subject_indices[0]).all().item())
+        ):
+            s0 = int(subject_indices[0].item())
+            output = torch.matmul(self.weights[s0], features)
+            if self.bias is not None:
+                output = output + self.bias[s0].view(1, -1, 1)
             return output
         output = torch.bmm(self.weights[subject_indices], features)
         if self.bias is not None:

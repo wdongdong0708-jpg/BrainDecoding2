@@ -25,6 +25,432 @@ from braindecoding.training.word_encoder_training import (
     resolve_amp_dtype,
 )
 
+def _resolve_preextract_batch_size(batch_size: int, device: torch.device) -> int:
+    """根据显存容量为预提取选择安全高效的批大小（<20GB 如 T4 上限 512 防显存抖动）。"""
+    bs = max(1, int(batch_size))
+    if device.type == "cuda":
+        try:
+            total_mem_gb = float(
+                torch.cuda.get_device_properties(device).total_memory
+            ) / float(1024 ** 3)
+            if total_mem_gb < 20.0:
+                bs = min(bs, 512)
+        except Exception:
+            pass
+    return bs
+
+
+def _can_use_recording_grouped_fast_extract(dataset_obj) -> bool:
+    """检查 Dataset 是否可安全启用按录音整段载入 + 设备端向量化切窗的极速预提取路径。"""
+    from braindecoding.data.word_window_dataset import WordWindowDataset
+
+    if not isinstance(dataset_obj, WordWindowDataset):
+        return False
+    if type(dataset_obj).read_meg is not WordWindowDataset.read_meg:
+        return False
+    if bool(getattr(dataset_obj, "zero_meg", False)):
+        return False
+    if hasattr(dataset_obj, "extract_cnn_embeddings_gpu"):
+        return False
+    return (
+        hasattr(dataset_obj, "_signal_path_strs")
+        and hasattr(dataset_obj, "_window_starts")
+        and hasattr(dataset_obj, "_subject_index_tensors")
+        and hasattr(dataset_obj, "_recording_ids")
+    )
+
+
+def _extract_word_window_dataset_multi_shift_fast(
+    model,
+    dataset_obj,
+    *,
+    shifts: Iterable[float],
+    device: torch.device,
+    batch_size: int = 512,
+    amp: bool = True,
+    amp_dtype: torch.dtype = torch.bfloat16,
+    shift_mode: str = "deterministic_circular",
+    preroll_seconds: float = 45.0,
+    show_progress: bool = True,
+    progress_desc: str = "Pre-extract [Fast Recording GPU]",
+    return_pre_head: bool = False,
+    return_raw_h_bins: bool = False,
+    project_h_bins_fn=None,
+    store_dtype: torch.dtype | None = None,
+) -> tuple[
+    dict[float, torch.Tensor],
+    dict[float, torch.Tensor | None],
+    dict[float, torch.Tensor | None],
+]:
+    """按录音单遍顺序载入信号并在目标设备上向量化切窗，同时提取一个或多个时间错位条件。
+
+    相比 ``DataLoader(num_workers=0)`` 逐事件从磁盘 mmap 做 306 行跨页切片：
+    - 每条录音（约 40 MB）仅顺序读盘并传输至 GPU **一次**（Clean + 5 路错位共享同一录音张量，I/O 降 6~36x）；
+    - 窗口切片、基线扣除与截断全部在 GPU 向量化完成（零 CPU/IPC 瓶颈）；
+    - 同一录音内所有样本同属一名受试者，自动触发 ``SpatialChannelMerger`` / ``SubjectLinear`` 单被试直乘快路径；
+    - 数值结果与 ``WordWindowDataset.read_meg`` 保持严格一致。
+    """
+    from braindecoding.data.word_window_dataset import (
+        _apply_causal_moving_average_highpass_full,
+        apply_causal_butterworth_highpass,
+        open_derived_signal,
+    )
+
+    model.brain_encoder.eval()
+    eff_amp_dtype = resolve_amp_dtype(amp_dtype)
+    use_amp = (
+        bool(amp)
+        and device.type == "cuda"
+        and eff_amp_dtype in {torch.float16, torch.bfloat16}
+    )
+    if store_dtype is None:
+        if use_amp and eff_amp_dtype == torch.bfloat16:
+            store_dtype = torch.bfloat16
+        elif use_amp and eff_amp_dtype == torch.float16:
+            store_dtype = torch.float16
+        else:
+            store_dtype = torch.float32
+
+    shift_list: list[float] = []
+    seen_shifts: set[float] = set()
+    for raw_s in shifts:
+        f_s = float(raw_s)
+        if f_s not in seen_shifts:
+            seen_shifts.add(f_s)
+            shift_list.append(f_s)
+    if not shift_list:
+        return {}, {}, {}
+
+    norm_mode = _normalize_shift_mode(shift_mode) or "deterministic_circular"
+    sr_hz = float(getattr(dataset_obj, "sampling_rate_hz", 50.0))
+    win_len = int(dataset_obj.window_samples)
+    effective_baseline = min(int(dataset_obj._baseline_samples), win_len)
+    clamp_val = float(dataset_obj._clamp)
+    strict_bounds = bool(getattr(dataset_obj, "_strict_window_bounds", False))
+    win_offset_sec = float(getattr(dataset_obj, "_window_offset_seconds", 0.0))
+    butter_active = bool(getattr(dataset_obj, "_butterworth_active", False))
+    ma_active = bool(getattr(dataset_obj, "_moving_avg_active", False))
+    hp_samples = int(getattr(dataset_obj, "_causal_highpass_samples", 0))
+    preloaded_map = getattr(dataset_obj, "_preloaded_signals", None) or {}
+
+    need_preroll_neg = False
+    min_neg_shift = 0.0
+    for f_s in shift_list:
+        s_samp = int(round(f_s * sr_hz))
+        if s_samp != 0 and norm_mode == "preroll":
+            if s_samp > 0:
+                raise ValueError(
+                    "Pre-Roll 因果移位模式仅允许严格过去移位 (temporal_shift_seconds <= 0)。"
+                )
+            need_preroll_neg = True
+            if f_s < min_neg_shift:
+                min_neg_shift = f_s
+
+    orig_shift_sec = getattr(dataset_obj, "temporal_shift_seconds", 0.0)
+    orig_shift_samp = getattr(dataset_obj, "temporal_shift_samples", 0)
+    orig_shift_mode = getattr(dataset_obj, "shift_mode", "deterministic_circular")
+    orig_preroll_sec = getattr(dataset_obj, "preroll_seconds", 45.0)
+
+    n_total = len(dataset_obj)
+    need_stage1_extras = bool(
+        return_pre_head or return_raw_h_bins or project_h_bins_fn is not None
+    )
+    has_pre_head = hasattr(model.brain_encoder, "encode_with_pre_head")
+    eff_bs = _resolve_preextract_batch_size(batch_size, device)
+
+    # 按信号文件路径分组（保留每个事件原始行号，兼容任意排序与跨录音切分）
+    path_to_rows: dict[str, list[int]] = {}
+    for row_idx, path_str in enumerate(dataset_obj._signal_path_strs):
+        path_to_rows.setdefault(path_str, []).append(row_idx)
+    rec_groups: list[tuple[str, np.ndarray]] = [
+        (p, np.asarray(rows, dtype=np.int64)) for p, rows in path_to_rows.items()
+    ]
+
+    z_by_shift: dict[float, torch.Tensor | None] = {s: None for s in shift_list}
+    pre_by_shift: dict[float, torch.Tensor | None] = {s: None for s in shift_list}
+    bins_by_shift: dict[float, torch.Tensor | None] = {s: None for s in shift_list}
+
+    try:
+        if need_preroll_neg and hasattr(dataset_obj, "ensure_preroll_buffers"):
+            dataset_obj.ensure_preroll_buffers(
+                min_neg_shift,
+                shift_mode="preroll",
+                preroll_seconds=float(preroll_seconds),
+            )
+
+        offsets_gpu = torch.arange(win_len, device=device, dtype=torch.long)
+        iterable, pbar = _wrap_progress(
+            rec_groups,
+            enabled=show_progress,
+            desc=progress_desc,
+            total=len(rec_groups),
+        )
+        try:
+            with torch.inference_mode():
+                for path_str, row_idx_np in iterable:
+                    n_rec = int(len(row_idx_np))
+                    if n_rec == 0:
+                        continue
+                    preloaded = preloaded_map.get(path_str)
+                    raw_rec = None
+                    if preloaded is not None:
+                        clean_np = np.asarray(preloaded, dtype=np.float32)
+                        rec_len = int(clean_np.shape[1])
+                    else:
+                        raw_rec = open_derived_signal(path_str)
+                        rec_len = int(raw_rec.shape[1])
+                        if butter_active:
+                            clean_np = apply_causal_butterworth_highpass(
+                                raw_rec,
+                                sampling_rate_hz=sr_hz,
+                                cutoff_hz=dataset_obj.causal_highpass_hz,
+                                order=dataset_obj.causal_highpass_order,
+                            )
+                        elif ma_active:
+                            clean_np = _apply_causal_moving_average_highpass_full(
+                                raw_rec,
+                                highpass_samples=hp_samples,
+                            )
+                        else:
+                            clean_np = np.array(raw_rec, dtype=np.float32, copy=True)
+
+                    c_dim = int(clean_np.shape[0])
+                    if not clean_np.flags.writeable or not clean_np.flags.c_contiguous:
+                        clean_np = np.array(clean_np, dtype=np.float32, copy=True)
+                    clean_gpu = torch.from_numpy(clean_np).to(
+                        device=device, non_blocking=False
+                    )
+
+                    combined_gpu: torch.Tensor | None = None
+                    buf_len = 0
+                    if need_preroll_neg:
+                        preroll_np = dataset_obj._get_preroll_for_index(
+                            int(row_idx_np[0])
+                        )
+                        buf_len = int(preroll_np.shape[1])
+                        if not butter_active and not ma_active:
+                            preroll_gpu = torch.from_numpy(
+                                np.array(preroll_np, dtype=np.float32, copy=True)
+                            ).to(device=device, non_blocking=False)
+                            combined_gpu = torch.cat([preroll_gpu, clean_gpu], dim=1)
+                            del preroll_gpu
+                        else:
+                            if raw_rec is None:
+                                raw_rec = open_derived_signal(path_str)
+                            combined_raw = np.concatenate(
+                                [
+                                    np.asarray(preroll_np, dtype=np.float32),
+                                    np.asarray(raw_rec, dtype=np.float32),
+                                ],
+                                axis=1,
+                            )
+                            if butter_active:
+                                combined_filt = apply_causal_butterworth_highpass(
+                                    combined_raw,
+                                    sampling_rate_hz=sr_hz,
+                                    cutoff_hz=dataset_obj.causal_highpass_hz,
+                                    order=dataset_obj.causal_highpass_order,
+                                )
+                            else:
+                                combined_filt = _apply_causal_moving_average_highpass_full(
+                                    combined_raw,
+                                    highpass_samples=hp_samples,
+                                )
+                            combined_gpu = torch.from_numpy(
+                                np.ascontiguousarray(combined_filt, dtype=np.float32)
+                            ).to(device=device, non_blocking=False)
+                            del combined_raw, combined_filt
+
+                    starts_base = dataset_obj._window_starts[row_idx_np].astype(
+                        np.int64, copy=True
+                    )
+                    out_of_bounds = (starts_base < 0) | (
+                        starts_base + win_len > rec_len
+                    )
+                    if np.any(out_of_bounds):
+                        if (
+                            strict_bounds
+                            and win_len == 50
+                            and win_offset_sec == 0.0
+                        ):
+                            raise ValueError(
+                                "词窗口超出 canonical continuous signal。"
+                            )
+                        np.clip(
+                            starts_base, 0, rec_len - win_len, out=starts_base
+                        )
+
+                    row_idx_t_cpu = torch.from_numpy(row_idx_np)
+                    subj_rec_cpu = dataset_obj._subject_index_tensors.index_select(
+                        0, row_idx_t_cpu
+                    )
+
+                    for f_s in shift_list:
+                        s_samp = int(round(f_s * sr_hz))
+                        if s_samp == 0:
+                            src_gpu = clean_gpu
+                            shift_starts_np = starts_base
+                        elif norm_mode == "preroll":
+                            assert combined_gpu is not None
+                            v_starts = buf_len + starts_base + s_samp
+                            if int(v_starts.min()) < 0:
+                                raise IndexError(
+                                    f"Pre-Roll 缓冲区长度不足：min_raw_start={int(starts_base.min() + s_samp)}, buf_len={buf_len}"
+                                )
+                            src_gpu = combined_gpu
+                            shift_starts_np = v_starts
+                        else:
+                            valid_span = rec_len - win_len + 1
+                            if valid_span <= 2 * win_len:
+                                raise ValueError(
+                                    "连续信号长度不足以执行非重叠时间错位对照。"
+                                )
+                            sh_starts = (starts_base + s_samp) % valid_span
+                            too_close = np.abs(sh_starts - starts_base) < win_len
+                            if np.any(too_close):
+                                step = win_len if s_samp > 0 else -win_len
+                                sh_starts[too_close] = (
+                                    sh_starts[too_close] + step
+                                ) % valid_span
+                            src_gpu = clean_gpu
+                            shift_starts_np = sh_starts
+
+                        for pos in range(0, n_rec, eff_bs):
+                            end = min(pos + eff_bs, n_rec)
+                            b_cur = end - pos
+                            starts_t = torch.from_numpy(
+                                shift_starts_np[pos:end]
+                            ).to(device=device, dtype=torch.long)
+                            flat_idx = (
+                                starts_t.unsqueeze(1) + offsets_gpu.unsqueeze(0)
+                            ).reshape(-1)
+                            signals = (
+                                src_gpu.index_select(1, flat_idx)
+                                .view(c_dim, b_cur, win_len)
+                                .permute(1, 0, 2)
+                                .contiguous()
+                            )
+                            if effective_baseline > 0:
+                                signals.sub_(
+                                    signals[:, :, :effective_baseline].mean(
+                                        dim=-1, keepdim=True
+                                    )
+                                )
+                            signals.clamp_(-clamp_val, clamp_val)
+                            subj_t = subj_rec_cpu[pos:end].to(
+                                device=device, non_blocking=False
+                            )
+
+                            with torch.autocast(
+                                device_type=device.type,
+                                dtype=eff_amp_dtype,
+                                enabled=use_amp,
+                            ):
+                                if need_stage1_extras and has_pre_head:
+                                    z_raw, h_pre, h_bins = (
+                                        model.brain_encoder.encode_with_pre_head(
+                                            signals, subj_t
+                                        )
+                                    )
+                                    z = F.normalize(z_raw, dim=-1)
+                                    if return_raw_h_bins:
+                                        h_bins_out = h_bins
+                                    elif project_h_bins_fn is not None:
+                                        h_bins_out = project_h_bins_fn(h_bins)
+                                    else:
+                                        h_bins_out = None
+                                else:
+                                    z = F.normalize(
+                                        model.brain_encoder(signals, subj_t),
+                                        dim=-1,
+                                    )
+                                    h_pre = z if return_pre_head else None
+                                    h_bins_out = None
+
+                            z_cpu = z.to(device="cpu", dtype=store_dtype)
+                            chunk_rows = row_idx_np[pos:end]
+                            is_contig = bool(
+                                b_cur == 1
+                                or int(chunk_rows[-1] - chunk_rows[0] + 1) == b_cur
+                                and np.all(np.diff(chunk_rows) == 1)
+                            )
+                            if z_by_shift[f_s] is None:
+                                z_by_shift[f_s] = torch.empty(
+                                    (n_total, int(z_cpu.shape[-1])),
+                                    dtype=store_dtype,
+                                    device="cpu",
+                                )
+                            if is_contig:
+                                r0 = int(chunk_rows[0])
+                                z_by_shift[f_s][r0 : r0 + b_cur].copy_(z_cpu)
+                            else:
+                                z_by_shift[f_s].index_copy_(
+                                    0, row_idx_t_cpu[pos:end], z_cpu
+                                )
+
+                            if return_pre_head and h_pre is not None:
+                                pre_cpu = h_pre.to(device="cpu", dtype=store_dtype)
+                                if pre_by_shift[f_s] is None:
+                                    pre_by_shift[f_s] = torch.empty(
+                                        (n_total, int(pre_cpu.shape[-1])),
+                                        dtype=store_dtype,
+                                        device="cpu",
+                                    )
+                                if is_contig:
+                                    r0 = int(chunk_rows[0])
+                                    pre_by_shift[f_s][r0 : r0 + b_cur].copy_(pre_cpu)
+                                else:
+                                    pre_by_shift[f_s].index_copy_(
+                                        0, row_idx_t_cpu[pos:end], pre_cpu
+                                    )
+
+                            if h_bins_out is not None:
+                                bins_cpu = h_bins_out.to(
+                                    device="cpu", dtype=store_dtype
+                                )
+                                if bins_by_shift[f_s] is None:
+                                    bins_by_shift[f_s] = torch.empty(
+                                        (n_total, int(bins_cpu.shape[-1])),
+                                        dtype=store_dtype,
+                                        device="cpu",
+                                    )
+                                if is_contig:
+                                    r0 = int(chunk_rows[0])
+                                    bins_by_shift[f_s][r0 : r0 + b_cur].copy_(
+                                        bins_cpu
+                                    )
+                                else:
+                                    bins_by_shift[f_s].index_copy_(
+                                        0, row_idx_t_cpu[pos:end], bins_cpu
+                                    )
+
+                    del clean_gpu
+                    if combined_gpu is not None:
+                        del combined_gpu
+        finally:
+            if pbar is not None:
+                pbar.close()
+    finally:
+        if hasattr(dataset_obj, "temporal_shift_seconds"):
+            dataset_obj.temporal_shift_seconds = orig_shift_sec
+        if hasattr(dataset_obj, "temporal_shift_samples"):
+            dataset_obj.temporal_shift_samples = orig_shift_samp
+        if hasattr(dataset_obj, "shift_mode"):
+            dataset_obj.shift_mode = orig_shift_mode
+        if hasattr(dataset_obj, "preroll_seconds"):
+            dataset_obj.preroll_seconds = orig_preroll_sec
+
+    out_z = {
+        s: (
+            buf
+            if buf is not None
+            else torch.empty((0, 0), dtype=store_dtype, device="cpu")
+        )
+        for s, buf in z_by_shift.items()
+    }
+    return out_z, pre_by_shift, bins_by_shift
+
+
 def _extract_single_dataset_cnn_embeddings(
     model,
     dataset_obj,
@@ -42,6 +468,28 @@ def _extract_single_dataset_cnn_embeddings(
 ) -> torch.Tensor:
     """在固定 temporal_shift_seconds 下按原始行序提取 Stage-1 CNN 归一化输出向量 [N, D]。"""
     model.brain_encoder.eval()
+    eff_amp_dtype = resolve_amp_dtype(amp_dtype)
+    if _can_use_recording_grouped_fast_extract(dataset_obj):
+        z_map, _, _ = _extract_word_window_dataset_multi_shift_fast(
+            model,
+            dataset_obj,
+            shifts=(float(temporal_shift_seconds),),
+            device=device,
+            batch_size=int(batch_size),
+            amp=bool(amp),
+            amp_dtype=eff_amp_dtype,
+            shift_mode=shift_mode,
+            preroll_seconds=float(preroll_seconds),
+            show_progress=show_progress,
+            progress_desc=progress_desc,
+            store_dtype=torch.float32,
+        )
+        result = z_map[float(temporal_shift_seconds)]
+        if out_tensor is not None:
+            out_tensor.copy_(result, non_blocking=False)
+            return out_tensor
+        return result
+
     orig_shift_sec = getattr(dataset_obj, "temporal_shift_seconds", 0.0)
     orig_shift_samp = getattr(dataset_obj, "temporal_shift_samples", 0)
     orig_shift_mode = getattr(dataset_obj, "shift_mode", "deterministic_circular")
@@ -79,7 +527,7 @@ def _extract_single_dataset_cnn_embeddings(
                 device=device,
                 batch_size=int(batch_size),
                 amp=bool(amp),
-                amp_dtype=amp_dtype,
+                amp_dtype=eff_amp_dtype,
                 show_progress=show_progress,
                 progress_desc=progress_desc,
                 progress_wrap=_wrap_progress,
@@ -96,7 +544,7 @@ def _extract_single_dataset_cnn_embeddings(
         use_amp = (
             bool(amp)
             and device.type == "cuda"
-            and amp_dtype in {torch.float16, torch.bfloat16}
+            and eff_amp_dtype in {torch.float16, torch.bfloat16}
         )
         chunks: list[torch.Tensor] = []
         iterable, pbar = _wrap_progress(
@@ -106,21 +554,22 @@ def _extract_single_dataset_cnn_embeddings(
             total=len(loader),
         )
         try:
-            for batch in iterable:
-                signal_key = "meg" if "meg" in batch else "eeg"
-                signals = batch[signal_key].to(device, non_blocking=True)
-                subject_indices = batch["subject_index"].to(
-                    device, non_blocking=True
-                )
-                with torch.autocast(
-                    device_type=device.type,
-                    dtype=amp_dtype,
-                    enabled=use_amp,
-                ):
-                    z = F.normalize(
-                        model.brain_encoder(signals, subject_indices), dim=-1
+            with torch.inference_mode():
+                for batch in iterable:
+                    signal_key = "meg" if "meg" in batch else "eeg"
+                    signals = batch[signal_key].to(device, non_blocking=True)
+                    subject_indices = batch["subject_index"].to(
+                        device, non_blocking=True
                     )
-                chunks.append(z.float().cpu())
+                    with torch.autocast(
+                        device_type=device.type,
+                        dtype=eff_amp_dtype,
+                        enabled=use_amp,
+                    ):
+                        z = F.normalize(
+                            model.brain_encoder(signals, subject_indices), dim=-1
+                        )
+                    chunks.append(z.float().cpu())
         finally:
             if pbar is not None:
                 pbar.close()
@@ -158,8 +607,29 @@ def _extract_single_dataset_stage1_features(
     return_raw_h_bins: bool = False,
     project_h_bins_fn=None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """单遍提取冻结 Stage-1 的 (z_norm, h_pre, h_bins_or_proj)，支持真实 MEG 与合成脉冲流 GPU 快路径。"""
+    """单遍提取冻结 Stage-1 的 (z_norm, h_pre, h_bins_or_proj)，支持真实 MEG 极速录音路径与合成脉冲流 GPU 快路径。"""
     model.brain_encoder.eval()
+    eff_amp_dtype = resolve_amp_dtype(amp_dtype)
+    if _can_use_recording_grouped_fast_extract(dataset_obj):
+        f_s = float(temporal_shift_seconds)
+        z_map, pre_map, bins_map = _extract_word_window_dataset_multi_shift_fast(
+            model,
+            dataset_obj,
+            shifts=(f_s,),
+            device=device,
+            batch_size=int(batch_size),
+            amp=bool(amp),
+            amp_dtype=eff_amp_dtype,
+            shift_mode=shift_mode,
+            preroll_seconds=float(preroll_seconds),
+            show_progress=show_progress,
+            progress_desc=progress_desc,
+            return_pre_head=bool(return_pre_head),
+            return_raw_h_bins=bool(return_raw_h_bins),
+            project_h_bins_fn=project_h_bins_fn,
+        )
+        return z_map[f_s], pre_map[f_s], bins_map[f_s]
+
     orig_shift_sec = getattr(dataset_obj, "temporal_shift_seconds", 0.0)
     orig_shift_samp = getattr(dataset_obj, "temporal_shift_samples", 0)
     orig_shift_mode = getattr(dataset_obj, "shift_mode", "deterministic_circular")
@@ -197,7 +667,7 @@ def _extract_single_dataset_stage1_features(
                 device=device,
                 batch_size=int(batch_size),
                 amp=bool(amp),
-                amp_dtype=amp_dtype,
+                amp_dtype=eff_amp_dtype,
                 show_progress=show_progress,
                 progress_desc=progress_desc,
                 progress_wrap=_wrap_progress,
@@ -216,13 +686,21 @@ def _extract_single_dataset_stage1_features(
         use_amp = (
             bool(amp)
             and device.type == "cuda"
-            and amp_dtype in {torch.float16, torch.bfloat16}
+            and eff_amp_dtype in {torch.float16, torch.bfloat16}
         )
         z_chunks: list[torch.Tensor] = []
         pre_chunks: list[torch.Tensor] = []
         bins_chunks: list[torch.Tensor] = []
         has_pre_head = hasattr(model.brain_encoder, "encode_with_pre_head")
-        store_dtype = torch.bfloat16 if (use_amp and amp_dtype == torch.bfloat16) else torch.float32
+        store_dtype = (
+            torch.bfloat16
+            if (use_amp and eff_amp_dtype == torch.bfloat16)
+            else (
+                torch.float16
+                if (use_amp and eff_amp_dtype == torch.float16)
+                else torch.float32
+            )
+        )
         iterable, pbar = _wrap_progress(
             loader,
             enabled=show_progress,
@@ -230,7 +708,7 @@ def _extract_single_dataset_stage1_features(
             total=len(loader),
         )
         try:
-            with torch.no_grad():
+            with torch.inference_mode():
                 for batch in iterable:
                     signal_key = "meg" if "meg" in batch else "eeg"
                     signals = batch[signal_key].to(device, non_blocking=True)
@@ -239,7 +717,7 @@ def _extract_single_dataset_stage1_features(
                     )
                     with torch.autocast(
                         device_type=device.type,
-                        dtype=amp_dtype,
+                        dtype=eff_amp_dtype,
                         enabled=use_amp,
                     ):
                         if has_pre_head:
@@ -434,7 +912,13 @@ def _preextracted_cache_path(
         json.dumps(sig_payload, sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
     win_tag = f"win{float(window_seconds):.2f}s".replace(".", "p")
-    cache_dir = cache_root() / "preextracted_cnn" / str(dataset)
+    env_pre_dir = os.environ.get("BRAINDECODING_PREEXTRACTED_DIR", "").strip()
+    base_dir = (
+        Path(env_pre_dir)
+        if env_pre_dir
+        else (cache_root() / "preextracted_cnn")
+    )
+    cache_dir = base_dir / str(dataset)
     cache_dir.mkdir(parents=True, exist_ok=True)
     return cache_dir / f"{subset_tag}_{win_tag}_{digest}.pt"
 
@@ -909,6 +1393,128 @@ def _preextract_with_prehead_or_session_calibration(
     t0 = time.perf_counter()
     train_meta = _extract_static_dataset_metadata(train_ds, device)
     val_meta = _extract_static_dataset_metadata(val_ds, device)
+    eff_amp_dtype = resolve_amp_dtype(amp_dtype)
+    z_disk_dtype = (
+        torch.float16
+        if (bool(amp) and device.type == "cuda" and eff_amp_dtype == torch.float16)
+        else torch.bfloat16
+    )
+
+    donor_train_z_raw: torch.Tensor | None = None
+    donor_val_z_raw: torch.Tensor | None = None
+    donor_shifted_z_raw: dict[float, torch.Tensor] = {}
+    if (not need_pre_head) and cache_to_disk and word_ckpt_sha256:
+        raw_donor_candidates = [
+            (
+                _preextracted_cache_path(
+                    dataset=dataset,
+                    subset_tag=subset_tag,
+                    word_ckpt_sha256=word_ckpt_sha256,
+                    window_seconds=window_seconds,
+                    window_start_offset_seconds=window_start_offset_seconds,
+                    shift_seconds=list(shifts),
+                    train_len=len(train_ds),
+                    val_len=len(val_ds),
+                    shift_mode=norm_shift_mode,
+                    preroll_seconds=eff_preroll,
+                    baseline_seconds=eff_baseline,
+                    causal_highpass_seconds=eff_causal_hp,
+                    causal_highpass_mode=eff_hp_mode,
+                    causal_highpass_hz=eff_hp_hz,
+                    causal_highpass_order=eff_hp_order,
+                    clamp=eff_clamp,
+                ),
+                norm_shift_mode,
+            ),
+            (
+                _preextracted_cache_path(
+                    dataset=dataset,
+                    subset_tag=subset_tag,
+                    word_ckpt_sha256=word_ckpt_sha256,
+                    window_seconds=window_seconds,
+                    window_start_offset_seconds=window_start_offset_seconds,
+                    shift_seconds=[],
+                    train_len=len(train_ds),
+                    val_len=len(val_ds),
+                    shift_mode="deterministic_circular",
+                    baseline_seconds=eff_baseline,
+                    causal_highpass_seconds=eff_causal_hp,
+                    causal_highpass_mode=eff_hp_mode,
+                    causal_highpass_hz=eff_hp_hz,
+                    causal_highpass_order=eff_hp_order,
+                    clamp=eff_clamp,
+                ),
+                "deterministic_circular",
+            ),
+            (
+                _preextracted_cache_path(
+                    dataset=dataset,
+                    subset_tag=subset_tag,
+                    word_ckpt_sha256=word_ckpt_sha256,
+                    window_seconds=window_seconds,
+                    window_start_offset_seconds=window_start_offset_seconds,
+                    shift_seconds=list(DEFAULT_CAUSAL_PREROLL_SHIFT_SECONDS),
+                    train_len=len(train_ds),
+                    val_len=len(val_ds),
+                    shift_mode=norm_shift_mode,
+                    preroll_seconds=eff_preroll,
+                    baseline_seconds=eff_baseline,
+                    causal_highpass_seconds=eff_causal_hp,
+                    causal_highpass_mode=eff_hp_mode,
+                    causal_highpass_hz=eff_hp_hz,
+                    causal_highpass_order=eff_hp_order,
+                    clamp=eff_clamp,
+                ),
+                norm_shift_mode,
+            ),
+            (
+                _preextracted_cache_path(
+                    dataset=dataset,
+                    subset_tag=subset_tag,
+                    word_ckpt_sha256=word_ckpt_sha256,
+                    window_seconds=window_seconds,
+                    window_start_offset_seconds=window_start_offset_seconds,
+                    shift_seconds=list(DEFAULT_SIAMESE_SHIFT_SECONDS),
+                    train_len=len(train_ds),
+                    val_len=len(val_ds),
+                    shift_mode="deterministic_circular",
+                    baseline_seconds=eff_baseline,
+                    causal_highpass_seconds=eff_causal_hp,
+                    causal_highpass_mode=eff_hp_mode,
+                    causal_highpass_hz=eff_hp_hz,
+                    causal_highpass_order=eff_hp_order,
+                    clamp=eff_clamp,
+                ),
+                "deterministic_circular",
+            ),
+        ]
+        for donor_path, donor_mode in raw_donor_candidates:
+            if not donor_path.is_file():
+                continue
+            try:
+                donor = torch.load(
+                    donor_path, map_location="cpu", weights_only=False
+                )
+                if (
+                    isinstance(donor, dict)
+                    and donor.get("train_clean_z") is not None
+                    and len(donor["train_clean_z"]) == len(train_ds)
+                    and len(donor["val_clean_z"]) == len(val_ds)
+                ):
+                    if donor_train_z_raw is None:
+                        donor_train_z_raw = donor["train_clean_z"]
+                        donor_val_z_raw = donor["val_clean_z"]
+                    if donor_mode == norm_shift_mode and isinstance(
+                        donor.get("train_shifted_z"), dict
+                    ):
+                        for sk, sv in donor["train_shifted_z"].items():
+                            if (
+                                len(sv) == len(train_ds)
+                                and float(sk) not in donor_shifted_z_raw
+                            ):
+                                donor_shifted_z_raw[float(sk)] = sv
+            except Exception:
+                continue
 
     print(
         f" [Pre-Extract Cache] Extracting frozen Stage-1 features ({profile}; "
@@ -922,28 +1528,47 @@ def _preextract_with_prehead_or_session_calibration(
             or not bool(ctx.h_bins_pca_ready.item())
         )
     )
-    train_z_raw, train_h_pre_raw, train_h_bins_obj = (
-        _extract_single_dataset_stage1_features(
-            model,
-            train_ds,
-            device=device,
-            batch_size=batch_size,
-            amp=amp,
-            amp_dtype=amp_dtype,
-            temporal_shift_seconds=0.0,
-            shift_mode=norm_shift_mode,
-            preroll_seconds=eff_preroll,
-            show_progress=show_progress,
-            progress_desc="Pre-extract [Train | Clean 0s + PreHead]",
-            return_pre_head=need_pre_head,
-            return_raw_h_bins=need_raw_bins_on_train,
-            project_h_bins_fn=(
-                ctx.project_h_bins
-                if (need_bins_pca and not need_raw_bins_on_train)
-                else None
-            ),
-        )
+    reused_raw_clean = (
+        not need_pre_head
+        and donor_train_z_raw is not None
+        and donor_val_z_raw is not None
     )
+    if reused_raw_clean:
+        train_z_raw = donor_train_z_raw
+        train_h_pre_raw = None
+        train_h_bins_obj = None
+        print(
+            " [Pre-Extract Cache] Reused raw Clean 0s (Train & Val) from matching Stage-1 cache "
+            "and applied in-memory causal session calibration (zero CNN recomputation).",
+            flush=True,
+        )
+    else:
+        train_z_raw, train_h_pre_raw, train_h_bins_obj = (
+            _extract_single_dataset_stage1_features(
+                model,
+                train_ds,
+                device=device,
+                batch_size=batch_size,
+                amp=amp,
+                amp_dtype=eff_amp_dtype,
+                temporal_shift_seconds=0.0,
+                shift_mode=norm_shift_mode,
+                preroll_seconds=eff_preroll,
+                show_progress=show_progress,
+                progress_desc=(
+                    "Pre-extract [Train | Clean 0s + PreHead]"
+                    if need_pre_head
+                    else "Pre-extract [Train | Clean 0s]"
+                ),
+                return_pre_head=need_pre_head,
+                return_raw_h_bins=need_raw_bins_on_train,
+                project_h_bins_fn=(
+                    ctx.project_h_bins
+                    if (need_bins_pca and not need_raw_bins_on_train)
+                    else None
+                ),
+            )
+        )
 
     # 严格仅基于训练集原始特征初始化均值与 Top-K PCA 基（绝不触碰 val/test）
     if (
@@ -984,6 +1609,70 @@ def _preextract_with_prehead_or_session_calibration(
         else:
             train_h_bins_proj = train_h_bins_obj
 
+    if reused_raw_clean:
+        val_z_raw = donor_val_z_raw
+        val_h_pre_raw = None
+        val_h_bins_proj = None
+    else:
+        val_z_raw, val_h_pre_raw, val_h_bins_proj = (
+            _extract_single_dataset_stage1_features(
+                model,
+                val_ds,
+                device=device,
+                batch_size=batch_size,
+                amp=amp,
+                amp_dtype=eff_amp_dtype,
+                temporal_shift_seconds=0.0,
+                shift_mode=norm_shift_mode,
+                preroll_seconds=eff_preroll,
+                show_progress=show_progress,
+                progress_desc=(
+                    "Pre-extract [Val   | Clean 0s + PreHead]"
+                    if need_pre_head
+                    else "Pre-extract [Val   | Clean 0s]"
+                ),
+                return_pre_head=need_pre_head,
+                return_raw_h_bins=False,
+                project_h_bins_fn=(ctx.project_h_bins if need_bins_pca else None),
+            )
+        )
+        # 顺带保存一份原始未校准 Clean 0s 缓存，供后续 R1/V1/R2 任意顺序运行直接复用
+        if (not need_pre_head) and cache_to_disk and word_ckpt_sha256:
+            try:
+                raw_clean_path = _preextracted_cache_path(
+                    dataset=dataset,
+                    subset_tag=subset_tag,
+                    word_ckpt_sha256=word_ckpt_sha256,
+                    window_seconds=window_seconds,
+                    window_start_offset_seconds=window_start_offset_seconds,
+                    shift_seconds=[],
+                    train_len=len(train_ds),
+                    val_len=len(val_ds),
+                    shift_mode="deterministic_circular",
+                    baseline_seconds=eff_baseline,
+                    causal_highpass_seconds=eff_causal_hp,
+                    causal_highpass_mode=eff_hp_mode,
+                    causal_highpass_hz=eff_hp_hz,
+                    causal_highpass_order=eff_hp_order,
+                    clamp=eff_clamp,
+                )
+                if not raw_clean_path.is_file():
+                    raw_tmp = raw_clean_path.with_suffix(".pt.tmp")
+                    torch.save(
+                        {
+                            "word_ckpt_sha256": str(word_ckpt_sha256),
+                            "shift_mode": "deterministic_circular",
+                            "preroll_seconds": eff_preroll,
+                            "train_clean_z": train_z_raw.to(dtype=z_disk_dtype),
+                            "val_clean_z": val_z_raw.to(dtype=z_disk_dtype),
+                            "train_shifted_z": {},
+                        },
+                        raw_tmp,
+                    )
+                    os.replace(raw_tmp, raw_clean_path)
+            except Exception:
+                pass
+
     train_clean_z, train_clean_self = ctx.calibrate_stage1_features(
         train_z_raw,
         train_h_pre_raw,
@@ -994,24 +1683,6 @@ def _preextract_with_prehead_or_session_calibration(
     )
     del train_z_raw, train_h_pre_raw, train_h_bins_proj
 
-    val_z_raw, val_h_pre_raw, val_h_bins_proj = (
-        _extract_single_dataset_stage1_features(
-            model,
-            val_ds,
-            device=device,
-            batch_size=batch_size,
-            amp=amp,
-            amp_dtype=amp_dtype,
-            temporal_shift_seconds=0.0,
-            shift_mode=norm_shift_mode,
-            preroll_seconds=eff_preroll,
-            show_progress=show_progress,
-            progress_desc="Pre-extract [Val   | Clean 0s + PreHead]",
-            return_pre_head=need_pre_head,
-            return_raw_h_bins=False,
-            project_h_bins_fn=(ctx.project_h_bins if need_bins_pca else None),
-        )
-    )
     val_clean_z, val_clean_self = ctx.calibrate_stage1_features(
         val_z_raw,
         val_h_pre_raw,
@@ -1024,31 +1695,67 @@ def _preextract_with_prehead_or_session_calibration(
 
     train_shifted_z: dict[float, torch.Tensor] = {}
     train_shifted_self: dict[float, torch.Tensor] = {}
-    for shift_sec in shifts:
-        f_sec = float(shift_sec)
-        shift_label = (
-            f"{shift_sec:+.0f}s"
-            if abs(shift_sec - round(shift_sec)) < 1e-6
-            else f"{shift_sec:+.1f}s"
-        )
-        sh_z_raw, sh_h_pre_raw, sh_h_bins_proj = (
-            _extract_single_dataset_stage1_features(
+    missing_shifts_s1 = [
+        float(s)
+        for s in shifts
+        if not ((not need_pre_head) and float(s) in donor_shifted_z_raw)
+    ]
+    extracted_shifts_z: dict[float, torch.Tensor] = {}
+    extracted_shifts_pre: dict[float, torch.Tensor | None] = {}
+    extracted_shifts_bins: dict[float, torch.Tensor | None] = {}
+    if len(missing_shifts_s1) > 1 and _can_use_recording_grouped_fast_extract(train_ds):
+        extracted_shifts_z, extracted_shifts_pre, extracted_shifts_bins = (
+            _extract_word_window_dataset_multi_shift_fast(
                 model,
                 train_ds,
+                shifts=missing_shifts_s1,
                 device=device,
                 batch_size=batch_size,
                 amp=amp,
-                amp_dtype=amp_dtype,
-                temporal_shift_seconds=f_sec,
+                amp_dtype=eff_amp_dtype,
                 shift_mode=norm_shift_mode,
                 preroll_seconds=eff_preroll,
                 show_progress=show_progress,
-                progress_desc=f"Pre-extract [Train | Shift {shift_label} + PreHead]",
+                progress_desc=f"Pre-extract [Train | {len(missing_shifts_s1)} shifts ({norm_shift_mode})]",
                 return_pre_head=need_pre_head,
                 return_raw_h_bins=False,
                 project_h_bins_fn=(ctx.project_h_bins if need_bins_pca else None),
             )
         )
+
+    for shift_sec in shifts:
+        f_sec = float(shift_sec)
+        if (not need_pre_head) and f_sec in donor_shifted_z_raw:
+            sh_z_raw = donor_shifted_z_raw.pop(f_sec)
+            sh_h_pre_raw, sh_h_bins_proj = None, None
+        elif f_sec in extracted_shifts_z:
+            sh_z_raw = extracted_shifts_z.pop(f_sec)
+            sh_h_pre_raw = extracted_shifts_pre.pop(f_sec, None)
+            sh_h_bins_proj = extracted_shifts_bins.pop(f_sec, None)
+        else:
+            shift_label = (
+                f"{shift_sec:+.0f}s"
+                if abs(shift_sec - round(shift_sec)) < 1e-6
+                else f"{shift_sec:+.1f}s"
+            )
+            sh_z_raw, sh_h_pre_raw, sh_h_bins_proj = (
+                _extract_single_dataset_stage1_features(
+                    model,
+                    train_ds,
+                    device=device,
+                    batch_size=batch_size,
+                    amp=amp,
+                    amp_dtype=eff_amp_dtype,
+                    temporal_shift_seconds=f_sec,
+                    shift_mode=norm_shift_mode,
+                    preroll_seconds=eff_preroll,
+                    show_progress=show_progress,
+                    progress_desc=f"Pre-extract [Train | Shift {shift_label} + PreHead]",
+                    return_pre_head=need_pre_head,
+                    return_raw_h_bins=False,
+                    project_h_bins_fn=(ctx.project_h_bins if need_bins_pca else None),
+                )
+            )
         sh_z_cal, sh_self_cal = ctx.calibrate_stage1_features(
             sh_z_raw,
             sh_h_pre_raw,
@@ -1071,10 +1778,10 @@ def _preextract_with_prehead_or_session_calibration(
                 "preroll_seconds": eff_preroll,
                 "feature_profile": profile,
                 "stage1_buffers": _export_stage1_calibration_buffers(ctx),
-                "train_clean_z": train_clean_z.to(dtype=torch.bfloat16),
-                "val_clean_z": val_clean_z.to(dtype=torch.bfloat16),
+                "train_clean_z": train_clean_z.to(dtype=z_disk_dtype),
+                "val_clean_z": val_clean_z.to(dtype=z_disk_dtype),
                 "train_shifted_z": {
-                    float(k): v.to(dtype=torch.bfloat16)
+                    float(k): v.to(dtype=z_disk_dtype)
                     for k, v in train_shifted_z.items()
                 },
             }
@@ -1150,10 +1857,17 @@ def preextract_frozen_cnn_features(
     eff_hp_hz = float(getattr(train_ds, "causal_highpass_hz", 0.5))
     eff_hp_order = int(getattr(train_ds, "causal_highpass_order", 2))
     eff_clamp = float(getattr(train_ds, "clamp", getattr(train_ds, "_clamp", 5.0)))
-    feature_dtype = (
-        torch.bfloat16
-        if (bool(amp) and device.type == "cuda" and amp_dtype == torch.bfloat16)
-        else torch.float32
+    amp_dtype = resolve_amp_dtype(amp_dtype)
+    if bool(amp) and device.type == "cuda" and amp_dtype == torch.bfloat16:
+        feature_dtype = torch.bfloat16
+    elif bool(amp) and device.type == "cuda" and amp_dtype == torch.float16:
+        feature_dtype = torch.float16
+    else:
+        feature_dtype = torch.float32
+    z_disk_dtype = (
+        torch.float16
+        if (bool(amp) and device.type == "cuda" and amp_dtype == torch.float16)
+        else torch.bfloat16
     )
     ctx_mod = getattr(model, "context_transformer", None)
     if ctx_mod is not None and (
@@ -1340,61 +2054,107 @@ def preextract_frozen_cnn_features(
         f"(Clean 0s + {len(shifts)} shifted conditions [{norm_shift_mode}], window={window_seconds:.2f}s)...",
         flush=True,
     )
-    if donor_train_clean is not None and donor_val_clean is not None:
+    need_clean = not (donor_train_clean is not None and donor_val_clean is not None)
+    missing_train_shifts = [float(s) for s in shifts if float(s) not in donor_shifted]
+    train_shifted_cpu: dict[float, torch.Tensor] = {}
+
+    if not need_clean:
         train_clean_cpu = donor_train_clean
         val_clean_cpu = donor_val_clean
         print(
             " [Pre-Extract Cache] Reused Clean 0s (Train & Val) from matching Stage-1 cache.",
             flush=True,
         )
-    else:
-        train_clean_cpu = _extract_single_dataset_cnn_embeddings(
-            model,
-            train_ds,
-            device=device,
-            batch_size=batch_size,
-            amp=amp,
-            amp_dtype=amp_dtype,
-            temporal_shift_seconds=0.0,
-            shift_mode=norm_shift_mode,
-            preroll_seconds=eff_preroll,
-            show_progress=show_progress,
-            progress_desc="Pre-extract [Train | Clean 0s]",
-        )
-        val_clean_cpu = _extract_single_dataset_cnn_embeddings(
-            model,
-            val_ds,
-            device=device,
-            batch_size=batch_size,
-            amp=amp,
-            amp_dtype=amp_dtype,
-            temporal_shift_seconds=0.0,
-            shift_mode=norm_shift_mode,
-            preroll_seconds=eff_preroll,
-            show_progress=show_progress,
-            progress_desc="Pre-extract [Val   | Clean 0s]",
-        )
 
-    train_shifted_cpu: dict[float, torch.Tensor] = {}
-    for shift_sec in shifts:
-        f_sec = float(shift_sec)
-        if f_sec in donor_shifted:
-            train_shifted_cpu[f_sec] = donor_shifted.pop(f_sec)
-            continue
-        shift_label = f"{shift_sec:+.0f}s" if abs(shift_sec - round(shift_sec)) < 1e-6 else f"{shift_sec:+.1f}s"
-        train_shifted_cpu[f_sec] = _extract_single_dataset_cnn_embeddings(
+    batch_train_shifts = ([0.0] if need_clean else []) + missing_train_shifts
+    if len(batch_train_shifts) > 1 and _can_use_recording_grouped_fast_extract(train_ds):
+        # 单遍按录音读盘并在 GPU 端同时切取 Clean 0s + 全部错位条件（I/O 与 H2D 降 6~36x）
+        z_multi_map, _, _ = _extract_word_window_dataset_multi_shift_fast(
             model,
             train_ds,
+            shifts=batch_train_shifts,
             device=device,
             batch_size=batch_size,
             amp=amp,
             amp_dtype=amp_dtype,
-            temporal_shift_seconds=f_sec,
             shift_mode=norm_shift_mode,
             preroll_seconds=eff_preroll,
             show_progress=show_progress,
-            progress_desc=f"Pre-extract [Train | Shift {shift_label} ({norm_shift_mode})]",
+            progress_desc=(
+                f"Pre-extract [Train | Clean+{len(missing_train_shifts)} shifts ({norm_shift_mode})]"
+                if need_clean
+                else f"Pre-extract [Train | {len(missing_train_shifts)} shifts ({norm_shift_mode})]"
+            ),
+            store_dtype=z_disk_dtype,
         )
+        if need_clean:
+            train_clean_cpu = z_multi_map.pop(0.0)
+            val_clean_cpu = _extract_single_dataset_cnn_embeddings(
+                model,
+                val_ds,
+                device=device,
+                batch_size=batch_size,
+                amp=amp,
+                amp_dtype=amp_dtype,
+                temporal_shift_seconds=0.0,
+                shift_mode=norm_shift_mode,
+                preroll_seconds=eff_preroll,
+                show_progress=show_progress,
+                progress_desc="Pre-extract [Val   | Clean 0s]",
+            )
+        for shift_sec in shifts:
+            f_sec = float(shift_sec)
+            if f_sec in donor_shifted:
+                train_shifted_cpu[f_sec] = donor_shifted.pop(f_sec)
+            else:
+                train_shifted_cpu[f_sec] = z_multi_map.pop(f_sec)
+    else:
+        if need_clean:
+            train_clean_cpu = _extract_single_dataset_cnn_embeddings(
+                model,
+                train_ds,
+                device=device,
+                batch_size=batch_size,
+                amp=amp,
+                amp_dtype=amp_dtype,
+                temporal_shift_seconds=0.0,
+                shift_mode=norm_shift_mode,
+                preroll_seconds=eff_preroll,
+                show_progress=show_progress,
+                progress_desc="Pre-extract [Train | Clean 0s]",
+            )
+            val_clean_cpu = _extract_single_dataset_cnn_embeddings(
+                model,
+                val_ds,
+                device=device,
+                batch_size=batch_size,
+                amp=amp,
+                amp_dtype=amp_dtype,
+                temporal_shift_seconds=0.0,
+                shift_mode=norm_shift_mode,
+                preroll_seconds=eff_preroll,
+                show_progress=show_progress,
+                progress_desc="Pre-extract [Val   | Clean 0s]",
+            )
+        for shift_sec in shifts:
+            f_sec = float(shift_sec)
+            if f_sec in donor_shifted:
+                train_shifted_cpu[f_sec] = donor_shifted.pop(f_sec)
+                continue
+            shift_label = f"{shift_sec:+.0f}s" if abs(shift_sec - round(shift_sec)) < 1e-6 else f"{shift_sec:+.1f}s"
+            train_shifted_cpu[f_sec] = _extract_single_dataset_cnn_embeddings(
+                model,
+                train_ds,
+                device=device,
+                batch_size=batch_size,
+                amp=amp,
+                amp_dtype=amp_dtype,
+                temporal_shift_seconds=f_sec,
+                shift_mode=norm_shift_mode,
+                preroll_seconds=eff_preroll,
+                show_progress=show_progress,
+                progress_desc=f"Pre-extract [Train | Shift {shift_label} ({norm_shift_mode})]",
+            )
     donor_shifted.clear()
 
     if cache_file is not None:
@@ -1405,10 +2165,10 @@ def preextract_frozen_cnn_features(
                     "word_ckpt_sha256": str(word_ckpt_sha256),
                     "shift_mode": norm_shift_mode,
                     "preroll_seconds": eff_preroll,
-                    "train_clean_z": train_clean_cpu.to(dtype=torch.bfloat16),
-                    "val_clean_z": val_clean_cpu.to(dtype=torch.bfloat16),
+                    "train_clean_z": train_clean_cpu.to(dtype=z_disk_dtype),
+                    "val_clean_z": val_clean_cpu.to(dtype=z_disk_dtype),
                     "train_shifted_z": {
-                        float(k): v.to(dtype=torch.bfloat16)
+                        float(k): v.to(dtype=z_disk_dtype)
                         for k, v in train_shifted_cpu.items()
                     },
                 },
