@@ -3,9 +3,9 @@
 自然连续语流脑磁（MEG）词对齐神经解码与局部跨词上下文编码研究代码库。
 
 核心科学主线：
-- **固定词窗 1.0 s 词对齐解码**：第一阶段独立训练并全程冻结单窗卷积基座（`Word-Only`），第二阶段引入同词间间隔错位脑信号窗口抑制相邻重叠窗口的隐式时长捷径，测试与推理统一采用无错位支路单次前向计算（`η_eval = 0.0`）。
-- **局部跨词联合编码（`Rolling-K2`）**：仅利用已到达前序词与最多 `r = 2` 个后续词窗直接定稿每个词的最终神经表征，并接入冻结 `Qwen3-8B-Base` 从左到右单遍束搜索解码句子。
-- **统一 MEG 数据底座（PNPL + 本地 BIDS）**：全仓统一复用唯一词窗数据集 `braindecoding/data/word_window_dataset.py`（`WordWindowDataset`），原生支持 `pnpl` 驱动的 `libribrain100`、`pallier2025_full`、`armeni2022` 以及兼容既有 `.pt` 权重的 10 被试 `pallier2025`。
+- **实验主协议（Protocol B）**：`3.0 s` 固定词窗（`0.5 s` 基线校正、`clamp = 5.0`）+ d'Ascoli 确定性句级哈希 `80/10/10` 零泄漏划分，以 `V=250` 词均衡 Macro Top-10 为主指标，联合 `V=50`、`Full-Vocab`、Pre-Roll 错位负对照、`SpSW >= 10 s` 零重叠同词拼接与全被试配对 Wilcoxon 检验（Protocol A `1.0 s` + 章节划分作辅助验证协议）。
+- **实验主方法（`V1_NoShift`）**：第一阶段独立训练并全程冻结单窗卷积基座 **`B1_BrainModule`**（唯一有效非捷径单窗基线；端到端 16 层 Transformer 仅作时间捷径负对照）；第二阶段叠加 1 层纯词内一元门控加性上下文编码器 **`SalienceGatedAdditiveEncoder`**（`V1_NoShift`，纯 Clean SigLIP，严格跨词线性与文本锥轴锁，测试期无错位单次前向 `η_eval = 0.0`），下游 Stage-3 接入冻结 `Qwen3-8B-Base` 单遍左到右束搜索。
+- **双模态 108 被试统一 MEG 数据底座**：全仓复用唯一词窗数据集 `braindecoding/data/word_window_dataset.py`（`WordWindowDataset`），原生支持 `pallier2025_full`（Listen 58 被试）、`pallier2025_read`（Read RSVP 50 被试，`STI101` 硬件对齐）、`libribrain100`、`armeni2022` 及兼容既有 `.pt` 权重的 10 被试 `pallier2025`。
 
 ---
 
@@ -37,7 +37,8 @@ BrainDecoding/
 | 数据集标识 | 来源与说明 | 默认预处理契约 |
 | :--- | :--- | :--- |
 | `pallier2025` | Pallier 2025 法语《小王子》10 被试本地 BIDS 派生缓存（严格保持既有 `.pt` 权重零重训加载） | 50 Hz + 单记录 `RobustScaler` + 0.5 s 基线扣除 + `[-5, 5]` 截断 |
-| `pallier2025_full` | 经 `pnpl` 拉取的完整 Pallier 2025 法语 MEG 数据集 | 强制 `standardize=False`，单记录 `RobustScaler`，运行时切窗 |
+| `pallier2025_full` | 经 `pnpl`/OpenNeuro `ds007523` 拉取的 58 被试 LittlePrinceListen 听觉 MEG（主数据集） | 强制 `standardize=False`，单记录 `RobustScaler`，主协议 `3.0 s + 80/10/10` |
+| `pallier2025_read` | 经 OpenNeuro `ds007524` S3 直通拉取的 50 被试 LittlePrinceRead 视觉 RSVP MEG（主数据集） | 同上，强制 `STI101` 硬件词长触发对齐与 306 通道顺序标准化 |
 | `libribrain100` | 经 `pnpl` 拉取的 LibriBrain 英语 MEG 数据集（单/多被试动态提取） | 同上，按会话/章节隔离划分单元防泄漏 |
 | `armeni2022` | 经 `pnpl` 拉取的 Armeni 2022 英语 MEG 数据集（3 被试动态提取） | 同上，支持 `sensor_xyz` 坐标投影 |
 
@@ -74,12 +75,13 @@ python -m braindecoding smoke --dataset pallier2025 --stage 1 --num-subjects 1 -
 # 2. 预热派生缓存
 python -m braindecoding cache --dataset pallier2025 --subject all --include-test
 
-# 3. 正式阶段训练（Stage 1 Word-Only -> Stage 2.1 Full-Context / Stage 2.2 Rolling-K2 / Stage 2.3 Prefix-Revision）
-python -m braindecoding train --config configs/training/pallier2025_word_encoder.yaml --seed 0 --subject all --require-cache --resume auto
-python -m braindecoding train --config configs/training/pallier2025_rolling_revision.yaml --seed 0 --subject all --require-cache --resume auto
+# 3. 正式主协议 B 训练（Stage 1 B1_BrainModule -> Stage 2 主方法 B4_V1_NoShift）
+python -u scripts/derive_dascoli_split.py --dataset pallier2025_full --download-extra-info --update-source-events
+python -u -m braindecoding train --config configs/training/pallier2025_full_dascoli_word_encoder.yaml --exp-tag proto_b_dascoli_b1_word --seed 0 --require-cache --resume auto
+python -u -m braindecoding train --config configs/training/pallier2025_full_protocol_b_salience_additive_noshift.yaml --exp-tag proto_b_dascoli_b4_v1_noshift --word-exp-tag proto_b_dascoli_b1_word --seed 0 --require-cache --resume auto
 
-# 4. 留出集词级评估与时间错位负对照
-python -m braindecoding eval-run --dataset pallier2025 --seed 0 --split test --all-stages --control-config configs/controls/temporal_shift/temporal_shift_control.yaml --require-cache
+# 4. 主协议 B 统一对比评估（V=250 + V=50 + Full-Vocab + Pre-Roll + SpSW + 配对 Wilcoxon + test-freq）
+python -u scripts/evaluate_dascoli_comparison.py --dataset pallier2025_full --event-table data/cache/derived/pallier2025_full/events/events_dascoli_80_10_10.csv --model B1_BrainModule=<B1_ckpt> --model B4_V1_NoShift=<B4_ckpt> --split test --seed 0 --vocab-sizes 250,50 --include-full-vocab --shift-seconds=-10,-20,-30,-40 --preroll-seconds 55.0 --min-gap-seconds 10.0
 
 # 5. Stage 3 序列解码流水线（export -> calibrate -> decode -> evaluate）
 python -m braindecoding decode-sentences --dataset pallier2025 --split test --seed 0,1,2

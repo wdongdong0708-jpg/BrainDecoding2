@@ -1,103 +1,147 @@
-# 自然连续语流局部跨词去偏编码与句子解码：当前生效实验协议快照
+# 跨模态自然连续语流词对齐神经解码与局部跨词上下文编码：当前生效实验协议快照
 
-> **维护原则（State Snapshot）**：本文件是 `BrainDecoding` 代码仓唯一生效的实验协议与基准结果状态快照，随主线演进**原地覆写更新**，不追加历史流水账（历史版本留存 `git log`）。此前 `2026-09-27` 的 `BGE-M3 + Qwen2.5-1.5B + A/B/C` 在线句子改写草案及 `C-Gated` 屏幕闪烁门控支线已彻底废弃。
+> **维护原则（State Snapshot）**：本文件是 `BrainDecoding` 代码仓**唯一生效**的实验主协议、主方法配置与权威基准结果状态快照，随主线演进**原地覆写更新**，不追加历史流水账（历史 10 被试 `1.0 s` 阶段快照留存 `git log`）。此前 `2026-09-27` 的 `BGE-M3 + Qwen2.5-1.5B + A/B/C` 在线句子改写草案及 `C-Gated` 屏幕闪烁门控支线已彻底废弃。
 
-- **当前生效主数据集**：`Pallier2025`（法语连续语音听觉 MEG《小王子》，10 名受试者 `sub-01..10`，随机种子 `Seeds [0, 1, 2]`）
-- **科学主线一句话**：第一阶段独立训练并冻结单词卷积基座（`Word-Only`）；第二阶段在跨词 Transformer 训练期引入同词间间隔错位脑窗遏制隐式词长捷径，测试期统一采用无错位支路单次前向（$\eta_{\text{eval}} = 0.0$）；将跨词视野收敛为已到达前序词与最多 $r = 2$ 个后续词窗的 `Local (r = 2)` 直接定稿输出，在将平均输入等待时间缩短一半以上的同时，获得与整句联合编码相当的词表征质量与更优的句子解码性能。
+- **正式实验主协议（Primary Protocol）**：**Protocol B**（`3.0 s` 固定词窗 + `0.5 s` 基线校正 + `clamp = 5.0` + d'Ascoli 确定性句级哈希 `80/10/10` 零泄漏划分；主指标为训练集 Top-250 词均衡 Macro Top-10 `V=250`，联合 `V=50`、`Full-Vocab`、Pre-Roll 错位对照、`SpSW >= 10 s` 零重叠同词拼接与全被试配对 Wilcoxon 检验）。
+- **辅助验证协议（Auxiliary Validation Protocol）**：**Protocol A**（`1.0 s` 短词窗 + SimpleB2T 章节划分 `run 1-6 / 7 / 8-9`，用于检验短时间窗与跨未见章节分布偏移下的稳健性）。
+- **正式主数据集（双模态 108 名独立 MEG 受试者）**：
+  1. **`pallier2025_full`（LittlePrinceListen，OpenNeuro `ds007523`）**：法语连续听觉语音 MEG，**58 名受试者**（`sub-01..58`，9 runs/人，Protocol B `test = 77,054` 词；Protocol A `test = 190,580` 词）。
+  2. **`pallier2025_read`（LittlePrinceRead，OpenNeuro `ds007524`）**：法语视觉 RSVP 阅读 MEG，**50 名受试者**（`sub-01..50`，9 runs/人，固定句内节拍 ~267 ms SOA、无听觉词长捷径；经 `STI101` 硬件词长触发对齐，Protocol B `test = 60,766` 词；Protocol A `test = 145,349` 词）。
+- **正式实验主方法（Primary Method）**：**`V1_NoShift`（`B4_V1_NoShift`）**——第一阶段独立训练并全程冻结单窗卷积基座 **`B1_BrainModule`**（唯一有效非捷径单窗基线；原论文端到端 16 层 Transformer 已被证实存在显著隐式时间捷径，仅作负对照）；第二阶段在其冻结表征上叠加 1 层纯词内一元显著性门控加性上下文编码器 **`SalienceGatedAdditiveEncoder`**（`16×32`、`±24` 句内相对位置 Softmax、`residual_max_norm = 0.65`，严格保持跨词线性聚合与文本锥轴锁），采用纯 Clean SigLIP 训练（`siamese_debiased.enabled = false` / `--no-siamese-debiased`）与无错位单次前向推理（$\eta_{\text{eval}} = 0.0$）。
 
 ---
 
-## 1. `[ACTIVE]` vs `[DEPRECATED]` 组件与符号映射表
+## 1. `[ACTIVE]` vs `[DEPRECATED]` 协议、方法与符号映射表
 
-| 代码工程阶段 / 符号 | 协议状态 | 论文标准术语 | 对应配置文件 / 说明 |
+| 代码工程阶段 / 标识符 | 协议状态 | 论文标准术语 | 对应配置文件 / 说明 |
 | :--- | :--- | :--- | :--- |
-| `stage: word` (`S0`) | `[ACTIVE]` | **单词独立解码（`Word-Only`）** | `configs/training/pallier2025_word_encoder.yaml`；第二阶段全程冻结作底 |
-| `stage: context`（端到端微调） | `[ACTIVE Baseline]` | **`Full-Context (Joint)`** | 未冻结 CNN 且未去偏的整句双向基线（暴露隐式时长泄露） |
-| `stage: context`（冻结 CNN，无去偏） | `[ACTIVE Baseline]` | **`+ Freeze CNN`** | 仅冻结 Stage 1 CNN、未施加错位约束的整句基线 |
-| `stage: context`（孪生错位去偏） | `[ACTIVE Reference]` | **`+ Debias, Full-Context`** | `configs/training/siamese_debiased/pallier2025_siamese_debiased_context.yaml` |
-| `stage: prefix_revision`（$r \in \{0, 1, 2\}$） | **`[ACTIVE Primary]`** | **局部跨词联合编码（`Local (r = 0/1/2)` / `+ Debias, Local (r = 2)`）** | `configs/training/siamese_debiased/pallier2025_siamese_debiased_prefix_revision.yaml`；可见范围 $z_{1:\min(n, i+r)}$ |
-| `stage: revision`（$R = 2$） | `[ACTIVE Appendix A]` | **对称短窗 `Local-Window (R = 2)`** | 局部窗 $[\max(1, i-2), \min(n, i+r)]$；附录对比消融 |
-| `raw_simple` / `raw_full` 序列解码 | **`[ACTIVE Primary]`** | **第三阶段束搜索句子解码（$\eta_{\text{eval}} = 0.0$）** | `configs/decoding/raw_simple_sequence_decoding_protocol.yaml` 与 `raw_full_sequence_decoding_protocol.yaml` |
-| `*_brain_only`（$\lambda = 0$ 神经贪心解码） | **`[ACTIVE Diagnostic]`** | **`Brain-Only`** | 不依赖 `Qwen3-8B-Base`（允许 `scorer=None`），直接逐词取神经得分矩阵 $\arg\max$ |
-| `shifted`（Pre-Roll $-75\text{ s}$ 错位序列） | **`[ACTIVE Baseline]`** | **`LM-Only`** | 同配置与语言模型束搜索下的无真实脑信号对齐负对照基线 |
-| `C-Gated` / `tau_gate` / `sweep_confidence_gate_pareto` | **`[DEPRECATED]`** | 严禁出现在论文中 | 已砍除“0 秒先出词 + 屏幕改写 + 防闪烁门控”支线，代码函数仅作兼容保留 |
-| `F_local` / 修订率 / 有害覆写 | **`[DEPRECATED]`** | 严禁出现在论文中 | 同上；导出脚本自动过滤（`decoded_bundles.pop("F_local", None)`） |
-| `BGE-M3` + `Qwen2.5-1.5B` + `A/B/C` 协议 | **`[DEPRECATED]`** | 已由下节 `T5-Large` + `Qwen3-8B-Base` + 固定 $r=2$ 定稿取代 | 旧 `2026-09-27` 草案仅留存于 Git 历史 |
+| **Protocol B · Stage 1 (`B1_BrainModule`)** | **`[ACTIVE Primary Baseline]`** | **单窗卷积基线（`B1_BrainModule`, `3.0 s`）** | Listen: `configs/training/pallier2025_full_dascoli_word_encoder.yaml`<br>Read: `configs/training/pallier2025_read_dascoli_word_encoder.yaml`；第二阶段全程冻结作底 |
+| **Protocol B · Stage 2 (`B4_V1_NoShift`)** | **`[ACTIVE Primary Method]`** | **轻量一元加性跨词编码器（`V1_NoShift`）** | Listen: `configs/training/pallier2025_full_protocol_b_salience_additive_noshift.yaml`<br>Read: `configs/training/pallier2025_read_protocol_b_salience_additive_noshift.yaml`（等价于 `*_dascoli_salience_additive_context.yaml --no-siamese-debiased`） |
+| Protocol A · Stage 1 (`R1_WordOnly`) | `[ACTIVE Auxiliary Baseline]` | 辅助短窗单窗基线（`1.0 s`, 章节划分） | Listen: `configs/training/pallier2025_full_word_encoder.yaml`<br>Read: `configs/training/pallier2025_read_word_encoder.yaml` |
+| Protocol A · Stage 2 (`A_V1_NoShift`) | `[ACTIVE Auxiliary Method]` | 辅助短窗跨章节验证（`1.0 s`, `V1_NoShift`） | Listen: `configs/training/siamese_debiased/pallier2025_full_salience_additive_context.yaml --no-siamese-debiased`<br>Read: `configs/training/siamese_debiased/pallier2025_read_salience_additive_context.yaml --no-siamese-debiased` |
+| Protocol B · `B2` 端到端 16 层 Transformer | `[ACTIVE Shortcut Diagnostic]` | 含时间捷径对照（d'Ascoli 原版 Transformer） | `configs/training/pallier2025_full_dascoli_context_transformer.yaml --from-scratch`；仅用于暴露隐式时间捷径，不作主对比基线 |
+| `B4_OursV1_Ch2` / `R0` / `R2` / `R4a` / `R4b` | `[ACTIVE Stage-2 Ablations]` | 主方法 `V1_NoShift` 的去偏/校准/损失/增广消融 | `configs/training/siamese_debiased/pallier2025_full_dascoli_salience_additive_context.yaml` 等；统一以主协议 B `V1_NoShift` 为底座单变量验证 |
+| Stage 3 冻结 `Qwen3-8B-Base` 单遍束搜索 | `[ACTIVE Downstream Decoding]` | 第三阶段句子解码（`raw_simple` / `raw_full`, $\eta_{\text{eval}} = 0.0$） | `configs/decoding/raw_simple_sequence_decoding_protocol.yaml` 与 `raw_full_sequence_decoding_protocol.yaml`；支持 `Brain-Only` 与 `LM-Only` 对照 |
+| 10 被试本地 `pallier2025`（`Rolling-K2`） | `[ACTIVE Legacy Compat]` | 早期 10 被试局部窗兼容检查点 | 保留于 `configs/training/pallier2025_*.yaml` 与 `tests/core/test_checkpoint_state_dict_compat.py`，严禁破坏 `state_dict` 键名 |
+| `C-Gated` / `tau_gate` / `F_local` / 屏幕闪烁改写 | **`[DEPRECATED]`** | 严禁出现在论文与新实验中 | 代码函数仅作历史兼容保留，导出管线自动过滤 |
+| `BGE-M3` + `Qwen2.5-1.5B` + `A/B/C` 草案 | **`[DEPRECATED]`** | 严禁出现在论文与新实验中 | 仅留存于 Git 历史 |
 
 ---
 
-## 2. 当前生效三阶段数据、模型与训练协议
+## 2. 正式主协议（Protocol B）与主方法（`V1_NoShift`）技术契约
 
-### 2.1 数据预处理与静态文本目标
-- **脑磁信号预处理**：原始 $1{,}000\text{ Hz}$ 滤波（$0.1\text{--}40\text{ Hz}$）后降采样至 $50\text{ Hz}$；按采集段以 `RobustScaler` 标准化；从词起始时刻 $\tau_i$ 截取固定时长 $T_{\text{win}} = 1.0\text{ s}$（$S = 50$ 采样点），扣除窗口前 $0.5\text{ s}$ 均值完成基线校正并截断至 $[-5, 5]$。测试划分共 $1{,}940$ 个连续片段（每受试者 $194$ 个）、$18{,}450$ 个测试词位；完整训练词表 $\lvert V\rvert = 2{,}020$（覆盖测试集 $82.49\%$ 词位）。
-- **目标词向量 $e_w$**：冻结 `t5-large` 第 12 层（`layer_fraction: 0.5`）子词均值池化并 $\ell_2$ 归一化（$d = 1{,}024$，`data/cache/derived/pallier2025/text/t5_large_layer_0_5/embeddings.npz`）。
-- **事件时间戳与四分类词性元数据**：通过 `neural_score_exporter.py`（`build_segment_inventory` / `enrich_segments_from_event_table`）为每个测试片段持久化词级 `onset_seconds`、`offset_seconds`、`pos_tags` 与 `is_content_word_mask`；`SyntheticTimingDataset` 支持可选 `include_onset_seconds=True` 输出浮点型词起始时间戳以计算 $\Delta_{\text{JS}}$ 与物理等待时长。
+### 2.1 数据预处理、硬件对齐与防泄漏划分
+- **脑磁信号统一预处理**：Elekta 306 路 MEG 原始 $1{,}000\text{ Hz}$ 连续记录执行 `0.1–40 Hz` 带通滤波 → `50 Hz` 重采样 → 按单条录音逐通道 `RobustScaler`（强制 `pnpl standardize=False`）；在线切窗截取固定时长 $T_{\text{win}} = 3.0\text{ s}$（$S = 150$ 采样点，`window_start_offset_seconds = 0.0`），扣除窗内前 `0.5 s`（25 点）基线均值并截断至 $[-5, 5]$。
+- **视觉阅读（`pallier2025_read` / `ds007524`）专项硬件对齐契约**：
+  - OpenNeuro `ds007524` 官方 `events.tsv` 的 `onset` 为固定 `300 ms` 步长静态模板，与真实 RSVP 节拍（~267 ms）及 `raw.first_samp` 存在数十秒累积漂移；适配器（`braindecoding/data/pnpl_dataset_adapter.py`）强制读取原始 FIF 通道 **`STI101`** 硬件触发码（清理 `>2048` 偏移后等于展示词原始字符长度），按 `SequenceMatcher` 精确匹配词长恢复真实触发时刻（全录音命中率须 `>= 90%`，未命中词按论文 `MissedWord` 标记不可训练；实测 50 被试 450 条录音总体可训练率 **`97.26%`**）。
+  - `sub-47..sub-50`（36 条录音）的 306 路 MEG 通道集合与 `sub-01..46` 完全一致但为编号升序排列，训练前统一按 `sub-01` 标准 Vectorview 306 通道顺序对齐。
+- **防泄漏 `80/10/10` 句级哈希划分（Protocol B）**：经 `scripts/derive_dascoli_split.py` 对齐官方 `extra_info.tsv` 句边界（Listen 58 被试与 Read 50 被试均达 `unaligned_fallback = 0`），按句文本连通分量执行确定性 SHA-256 哈希划分为 `~80% train / ~10% val / ~10% test`，保证跨划分重复句文本泄漏 `train∩val = 0, train∩test = 0, val∩test = 0`。
+- **目标词向量 $e_w$**：冻结 `t5-large` 第 12 层（`layer_fraction = 0.5`）子词均值池化并 $\ell_2$ 归一化（$d = 1{,}024$）。
 
-### 2.2 Stage 1 与 Stage 2 训练超参
-- **Stage 1（`Word-Only`）**：`configs/training/pallier2025_word_encoder.yaml`。$306 \to 270$ 空间注意力 + 5 个残差膨胀卷积块（隐藏维度 $160$，核大小 $3$）+ 时间注意力池化；`D-SigLIP` 去重对比损失（初始温度 $10.0$、偏置 $-10.0$、重复屏蔽阈值 $0.999$）；`AdamW`（`lr = 4e-4`, `weight_decay = 0.0`, `batch_size = 256`, `bf16-mixed`）。
-- **Stage 2（去偏跨词联合编码）**：加载同种子 Stage 1 `best.pt` 并全程冻结 CNN（`freeze_brain_encoder_epochs = 30`）；上层为 16 层 16 头带 RoPE 的非预训练 Transformer（$d = 1{,}024$，注意力丢弃率 $0.1$）；`AdamW`（`lr = 1e-4`, `weight_decay = 0.01`, `batch_size = 128`）。
-  - 同段错位负锚点：$M = 6$ 组循环平移 $\delta_m \in \{-15, -30, -45, -60, -90, -120\}\text{ s}$，训练期扣除系数 $\eta = 0.50$，零化惩罚权重 $\lambda_{\text{null}} = 10.0$；
-  - 局部前序前缀加后续词模型 `Local (r = 0/1/2)`（`configs/training/siamese_debiased/pallier2025_siamese_debiased_prefix_revision.yaml`）额外施加相对 $r = 0$ 的跨步一致性惩罚：$\lambda_\Delta = 8.0$、$\lambda_{\text{dir}} = 0.50$（配置中对应字段 `lambda_delta_null: 8.0`、`beta_delta_cm: 0.50`），等权优化 $r \in \{0, 1, 2\}$ 三步均值损失。
+### 2.2 Stage 1 基线与 Stage 2 主方法超参（双模态严格零调参统一）
+- **Stage 1 基线（`B1_BrainModule`）**：
+  - `306 → 270` 空间通道合并 + 5 层残差膨胀卷积（`hidden=160, kernel_size=3, dilation_period=5, batch_norm=true, subject_layers=true`）+ 时间注意力池化；`SigLIP` 对比损失；`AdamW`（`lr = 1e-4, weight_decay = 0.0, batch_size = 128, fp32/TF32, epochs = 50, patience = 10, early_stop_metric = vocab250`）；批采样按录音级上下文 `runtime_context_uid` 分组。
+- **Stage 2 主方法（`B4_V1_NoShift`）**：
+  - 加载同种子 `B1_BrainModule` `best.ckpt` 并**全程冻结 CNN**（`freeze_brain_encoder_epochs = 30`）；
+  - 上层为 1 层纯词内一元门控加性跨词编码器 **`SalienceGatedAdditiveEncoder`**（`heads = 16, head_dimension = 32, max_relative_distance = 24, residual_max_norm = 0.65, attention_dropout = 0.1`），跨词聚合严格线性并保留末段文本锥轴锁；
+  - 纯 Clean SigLIP 优化（`siamese_debiased.enabled = false`, `preextract_frozen_cnn = true` 单路预提取，`AdamW lr = 3e-4, weight_decay = 0.01, batch_size = 128, bf16-mixed / T4 自动 fp16, epochs = 30, patience = 6, early_stop_min_epoch = 3, early_stop_metric = vocab250`）；测试与推理均为单次前向（$\eta_{\text{eval}} = 0.0$）。
 
-### 2.3 Stage 3 序列解码与后处理评估协议
-- **语言模型**：冻结 `Qwen/Qwen3-8B-Base`。
-- **束搜索与 `Brain-Only` 对照**：每步保留脑信号余弦 Top $K_{\text{cand}} = 20$ 候选，局部 Softmax 温度 $T_r \in \{0.06, 0.07\}$（验证集网格选择），束宽 $B = 5$；语言权重满足 $\lambda_{K_0} \ge \lambda_{K_1} \ge \lambda_{K_2}$ 且测试推理固定 $\eta_{\text{eval}} = 0.0$。同时开启 `include_brain_only: true`（`S0_brain_only`, `K0_brain_only`, `K1_brain_only`, `K2_brain_only`, `F_brain_only`），在 $\lambda = 0$、`scorer=None` 下执行纯神经 $\arg\max$ 解码；`shifted`（Pre-Roll $-75\text{ s}$）对应 `LM-Only` 基线。
-- **跨被试多观测扩展（$k \in \{1, 2, 5, 10\}$）**：在 `rolling_beam_search.py` 与 `sequence_decoding_protocol.yaml` 中配置默认 `multi_subject_aggregation_mode: agreement_weighted`（`multi_subject_agreement_alpha: 2.0`，对标 SimpleB2T Eq. 7–8：按各受试者句段/词位平均余弦相似度与群体均值矢量的一致性加权聚合），同时兼容保留 `rms_preserved` 与 `F` 状态回填（`K2` / `F` 齐头并进）。
-- **两套正式评估协议与细粒度指标**：
-  1. **主基准（无 OOV 长句闭集 `L >= 5, 0% OOV`）**：`configs/decoding/raw_simple_sequence_decoding_protocol.yaml`，覆盖基准全集 $\lvert V\rvert = 131\ (n = 300,\ 2{,}300\text{ 词位})$ 及贪心覆盖子集 $\lvert V\rvert = 50\ (n = 100)$、$\lvert V\rvert = 100\ (n = 220)$。
-  2. **完整测试集协议**：`configs/decoding/raw_full_sequence_decoding_protocol.yaml`，覆盖未筛选全部 $n = 1{,}940$ 个测试片段、完整训练词表 $\lvert V\rvert = 2{,}020$。
-  3. **真实物理等待与四分类词性指标**：基于事件时间戳由 `compute_mean_physical_wait_seconds` 精确计算每个词从起始时刻到定稿窗口结束的物理等待时长
-     $$\text{Wait}_i(r) = \tau_{\min(n, i+r)} - \tau_i + T_{\text{win}}$$
-     并由 `classify_part_of_speech_four_way` 统计 **名词 (`Noun`)、动词 (`Verb`)、形容词/副词 (`Adj/Adv`) 与功能词 (`Function`)** 四大词类词准确率（适配 French TreeBank 与 Universal Dependencies 标签）。
-
----
-
-## 3. 锁定测试评估口径与权威锚点结果（Seeds `0, 1, 2`, 均值 ± 标准差）
-
-### 3.1 词级检索主表（主文词级检索口径）
-- **锁定口径**：共同测试词位 $N = 14{,}590$，50 词查询位 $N_{50} = 7{,}440$；错位对照采用严格不接触未来的前序 $45.0\text{ s}$ 缓冲（`shift_mode=preroll`, $\delta_{\text{eval}} \in \{-10, -20, -30, -40\}\text{ s}$），单次前向推理 $\eta_{\text{eval}} = 0.0$；词类等权平衡准确率（随机机会 Top-10 $= 20.00\%$，Top-1 $= 2.00\%$）。
-
-| 模型设置 | Top-10 Clean (%) ↑ | Top-10 Shifted (%) ↓ | Top-10 净增益 (pp) ↑ | Top-1 Clean (%) ↑ | Top-1 Shifted (%) ↓ | Top-1 净增益 (pp) ↑ |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `Word-Only` | `40.64 ± 0.15` | `20.07 ± 0.16` | `+20.57 ± 0.04` | `6.64 ± 0.13` | `1.97 ± 0.11` | `+4.67 ± 0.23` |
-| `Full-Context (Joint)` | `68.42 ± 0.42` | `61.14 ± 0.78` | `+7.28 ± 1.17` | `20.74 ± 0.42` | `14.88 ± 1.01` | `+5.86 ± 1.34` |
-| `+ Freeze CNN` | `64.33 ± 0.88` | `50.49 ± 3.45` | `+13.84 ± 2.61` | `17.24 ± 0.77` | `9.60 ± 1.29` | `+7.64 ± 0.54` |
-| `+ Debias, Full-Context` | `57.95 ± 2.51` | `22.61 ± 0.63` | `+35.33 ± 3.14` | `13.58 ± 1.57` | `2.62 ± 0.13` | `+10.96 ± 1.69` |
-| **`+ Debias, Local (r = 2)`** | **`58.70 ± 1.02`** | `23.65 ± 0.17` | `+35.05 ± 1.17` | **`14.42 ± 0.35`** | `3.11 ± 0.11` | **`+11.31 ± 0.25`** |
-
-- **核心消融锚点（同 $N_{50} = 7{,}440$ 口径）**：
-  - `Local-Window (R = 2)` 对称短窗：Top-10 Clean `61.46 ± 0.88%` / Shifted `29.96 ± 1.03%` / Net `+31.50 ± 0.23 pp`；
-  - `Local (r = 2) w/o L_delta-null`：Top-10 Clean `57.89 ± 1.15%` / Shifted `24.62 ± 0.44%` / Net `+33.27 ± 1.44 pp`；
-  - `Local (r = 2) + 测试在线均值扣除 (ema_decay=0.99, eta_eval=0.5)`：Top-10 Clean `58.42 ± 0.97%` / Shifted `23.74 ± 0.15%` / Net `+34.69 ± 1.10 pp`。
-
-### 3.2 句子解码主表与全测试集锚点（$k = 1, \eta_{\text{eval}} = 0.0$）
-
-| 解码策略 | 验证集 $\lambda_r$ | $\lvert V\rvert=100$ BLEU-1 (%) | $\lvert V\rvert=131$ BLEU-1 (%) | $\lvert V\rvert=131$ Top-1 (%) | $\lvert V\rvert=131$ 平均等待 (s) | 全集 $\lvert V\rvert=2{,}020$ BLEU-1 (%) | 全集平均等待 (s) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `Word-Only` | `0.13` | `15.90 ± 0.83` | `13.26 ± 0.47` | `6.43 ± 0.16` | `1.00` | `9.15 ± 0.56` | `1.00` |
-| `Local (r = 0)` | `0.12` | `17.09 ± 0.83` | `14.78 ± 0.77` | `7.49 ± 0.58` | `1.00` | `12.20 ± 0.64` | `1.00` |
-| `Local (r = 1)` | `0.08` | `20.15 ± 1.23` | `17.10 ± 0.59` | `10.38 ± 0.32` | `1.87` | `13.63 ± 0.32` | `1.89` |
-| **`Local (r = 2)`** | `0.08` | **`21.74 ± 0.99`** | **`18.70 ± 0.94`** | **`12.10 ± 0.29`** | `2.61` | **`14.09 ± 0.42`** | `2.69` |
-| `Full-Context` | `0.37` | `20.90 ± 2.01` | `17.55 ± 1.75` | `10.51 ± 1.94` | `5.33` | `12.38 ± 0.97` | `8.31` |
-
-*(注：本文全部核心与对比实验统一基于 `T5-Large` 文本表征与统一测试口径执行，严禁混入已废弃的历史 `BAAI/bge-m3` 存档。5 模型合成脉冲与先验对齐诊断由当前训练好的 `T5-Large` 检查点直接通过 `SyntheticTimingDataset` 纯前向评测生成；孤立单字拉宽窗对照基于同一 `T5-Large` Stage-1 `Word-Only` 架构分别训练 `1.00 s` / `1.28 s` / `1.50 s` / `2.50 s` 并于 `common_horizon_delay = 2` 口径评测；完整论文数据导出由 `scripts/export_manuscript_studies.py` 输出至 Google Drive 与 `data/results/exports/manuscript_studies/`，代码仓轻量化结构表已归档于 `data/results/studies/pallier2025/`，完整导出报告源位于独立论文仓 `C:\Users\Administrator\Desktop\论文\笔记本\实验数据\`。)*
+### 2.3 统一测试评估与防捷径审计口径（`scripts/evaluate_dascoli_comparison.py`）
+- 冻结词表 `V=250`、`V=50` 及全词表 `Full-Vocab`（`--include-full-vocab`）**严格仅按 `train` 词频构建**；
+- 错位负对照采用严格因果过去 Pre-Roll（`shift_mode=preroll, preroll=55.0 s, shift=-10,-20,-30,-40 s`）测算 `Sh10` 与净增益 `Net10 = Cln10 - Sh10`；
+- 零重叠同词拼接 `SpSW` 强制相邻词窗口来自间隔 `min_gap >= 10.0 s` 的真实同词脑窗，彻底剥离物理窗口重叠与局部噪声相关，检验纯跨词语义整合能力；
+- 同步报告**全被试配对双侧 Wilcoxon 检验**及独立 **`test-freq V=250` 审计**。
 
 ---
 
-## 4. 已落地的论文重构诊断与定性导出管线（`scripts/export_manuscript_studies.py`）
+## 3. 权威测试集基准锚点（`seed = 0`，双模态 108 被试）
 
-对应代码实现模块为 [`braindecoding/evaluation/manuscript_study_exporter.py`](../../braindecoding/evaluation/manuscript_study_exporter.py)，一键命令行入口为 [`scripts/export_manuscript_studies.py`](../../scripts/export_manuscript_studies.py)，并在 Colab 流水线单元格 `任务 9`–`任务 11` 自动执行：
+### 3.1 主协议 Protocol B（`3.0 s` + d'Ascoli `80/10/10`）
 
-1. **5 模型 `T5-Large` 前置去偏与词长先验对齐诊断（图 2 + 表 S1a，零主模型重训）**：
-   - 调用 `evaluate_five_model_t5_diagnostics` 基于当前 `T5-Large` 检查点（`Word-Only`、`Full-Context (Joint)`、`+ Freeze CNN`、`+ Debias, Full-Context`、`+ Debias, Local (r = 2)`）在同一 `common_horizon_delay = 2` 测试子集上执行纯前向 `SyntheticTimingDataset`（`shared` / `independent`，`evaluation_seed = 20261009`）脉冲响应评测，并结合 `causal_fast_audit` 的 Clean / Shifted 指标导出 `five_model_debiasing_ledger.csv`、`synthetic_timing_summary.csv` 与 `five_model_t5_diagnostics_test.json`；
-   - 跨全部 5 组模型计算预测词长高斯核密度与真实物理词长先验分布之间的 Jensen-Shannon 散度及降低量 $\Delta_{\text{JS}}$（单位：`bits`，含多随机种子均值±标准差与 Holm 校正置换检验 $p_{\text{Holm}}$）及 Top-10 词长误差下降（ms），导出 `duration_prior_alignment.csv`；
-   - 基于 5 模型 `.pt` 词表得分抽取典型内容词（含不同词长）在未去偏模型与 `Local (r = 2)` 下的 Top-10 近邻词、目标词排名与真实物理词长，导出 `word_top10_neighborhoods.json` 与 `.csv`。
-2. **词级视野对比、孤立单窗拉宽与词频四分位分层（图 3）**：
-   - 调用 `collect_t5_long_window_comparison_rows` 汇总同一 `T5-Large` 体系下的 Stage-1 孤立拉宽词窗对照（`1.00 s` / `1.28 s` / `1.50 s` / `2.50 s`）与 Stage-2 去偏跨词家族（`Local (r = 0/1/2)`、`Full-Context`），导出 `long_window_comparison.csv`；
-   - 基于事件时间戳导出 `physical_wait_distribution.csv`（`Word-Only` 与 `Local (r = 0..4)`、`Full-Context` 真实等待时长）；
-   - 按训练集词频等分为 `Q1`–`Q4` 四分位统计各状态 Clean / Shifted / Net Top-10 与 Top-1，导出 `word_frequency_quartiles.csv`。
-3. **句子解码定性例句、逐词候选矩阵与跨受试者耦合（图 4 + 表 1–2）**：
-   - 导出单句代表性逐词 Top-5 神经概率矩阵（`sentence_neural_top5_matrix.json`）；
-   - 按句子 BLEU-1 分位数抽取 `P90` / `P50` / `P10` 真实法语测试例句对比 `Word-Only`、`Local (r = 0/2)` 与 `Full-Context` 解码输出（`decoded_sentence_quantile_examples.json`）；
-   - 计算受试者维度“词级 Top-10 (%) vs 句级 BLEU-1 (%) / Word Acc (%)”Pearson $r$、$p$ 值与 OLS 斜率，导出 `subject_retrieval_sentence_coupling.csv` 与 `.json`。
->>>>>>> simplify_brain_decoding_loss
+#### (a) LittlePrinceListen（`pallier2025_full`，58 被试，`test = 77,054` 词）
+- 导出锚点：`/content/drive/MyDrive/BrainDecoding_v2/exports/pallier2025_n58_protocol_b_dascoli_compare_seed0.json`
+
+| 模型 | 选中 Epoch | `V250_Cln10` | `V250_Sh10` | `V250_Net10` | `V250_SpSW10` | `V250_dS1` | `V50_Cln10` | `V50_Sh10` | `V50_Net10` | `V50_SpSW10` | `V50_dS1` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`B1_BrainModule`（基线）** | ep 13 | **16.32%** | 4.41% | +11.91pp | 18.04% | +0.00pp | 41.97% | 20.30% | +21.66pp | 42.55% | +0.00pp |
+| **`B4_V1_NoShift`（主方法）** | ep 5 | **22.45%** | **5.57%** | **+16.88pp** | **19.47%** | **+6.13pp** | **48.89%** | **21.92%** | **+26.97pp** | **45.60%** | **+6.92pp** |
+| `B4_OursV1_Ch2`（去偏消融） | ep 5 | 22.17% | 5.53% | +16.64pp | 19.42% | +5.85pp | 48.96% | 21.70% | +27.26pp | 45.85% | +6.99pp |
+
+- **58 被试配对 Wilcoxon（`B4_V1_NoShift vs B1_BrainModule`）**：
+  - `V250.Cln +6.32 ± 0.26pp` (`58/58 > 0, p = 3.51e-11`) | `V250.Net +5.13 ± 0.26pp` (`58/58 > 0, p = 3.51e-11`) | `V250.SpSW +1.51 ± 0.27pp` (`45/58 > 0, p = 5.60e-06`)
+  - `V50.Cln +6.96 ± 0.29pp` (`58/58 > 0, p = 3.51e-11`) | `V50.Net +5.34 ± 0.31pp` (`57/58 > 0, p = 4.10e-11`) | `V50.SpSW +3.07 ± 0.28pp` (`55/58 > 0, p = 1.34e-10`)
+- **独立 `Test-Freq V=250` 审计（overlap = `57.6%`）**：`B1` `Cln 14.13% / Net +9.88pp / SpSW 16.13%` → **`B4_V1_NoShift` `Cln 19.29% / Net +14.02pp / SpSW 17.44%`**（`B1` 本身已超越 d'Ascoli et al. 2025 Fig. 2B 原文 `BrainModule = 13.55%`）。
+- **全词表参考锚点**：`B4_V1_NoShift` `FV_Mic10 = 11.66%` / `FV_MedR = 341` / `SpSWfv10 = 9.52%`。
+
+#### (b) LittlePrinceRead（`pallier2025_read`，50 被试，`test = 60,766` 词，零调参跨模态迁移）
+- 导出锚点：`/content/drive/MyDrive/BrainDecoding_v2/exports/pallier2025_read_n50_protocol_b_dascoli_compare_seed0.json`
+
+| 模型 | `V250_Cln10` | `V250_Sh10` | `V250_Net10` | `V250_SpSW10` | `V250_dS1` | `V50_Cln10` | `V50_Sh10` | `V50_Net10` | `V50_SpSW10` | `V50_dS1` | `FV_Mic / Mac / MedR` (`\|V\|=2,278`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **`B1_BrainModule`（基线）** | 33.82% | 4.61% | +29.20pp | 33.21% | +0.00pp | 65.83% | 20.41% | +45.42pp | 65.57% | +0.00pp | `25.54% / 12.82% / 79.0` |
+| **`B4_V1_NoShift`（主方法）** | **36.12%** | **4.75%** | **+31.36pp** | **35.50%** | **+2.30pp** | **66.41%** | **20.53%** | **+45.88pp** | **66.54%** | **+0.57pp** | `25.11% / 13.50% / 94.0` (`FV_Net +22.62pp`, `p=0.43`) |
+
+- **50 被试配对 Wilcoxon（`B4_V1_NoShift vs B1_BrainModule`）**：
+  - `V250.Cln +2.19 ± 0.25pp` (`45/50 > 0, p = 2.26e-10`) | `V250.Net +2.05 ± 0.27pp` (`44/50 > 0, p = 4.06e-09`) | **`V250.SpSW +2.41 ± 0.32pp` (`40/50 > 0, p = 3.09e-09`)**
+  - `V50.Cln +0.57 ± 0.18pp` (`37/50 > 0, p = 6.46e-04`) | `V50.Net +0.45 ± 0.21pp` (`33/50 > 0, p = 3.72e-02`) | `V50.SpSW +0.98 ± 0.23pp` (`37/50 > 0, p = 8.63e-05`)
+- **独立 `Test-Freq V=250` 审计（overlap = `54.0%`）**：`B1` `Cln 29.69% / Sh 4.47% / Net +25.21pp / SpSW 31.61%` → **`B4_V1_NoShift` `Cln 31.66% / Sh 4.61% / Net +27.06pp / SpSW 32.82%`**。
+
+---
+
+### 3.2 辅助验证协议 Protocol A（`1.0 s` + SimpleB2T 章节划分 `run 1-6 / 7 / 8-9`）
+
+| 数据集 | 模型 | `V250_Cln10` | `V250_Sh10` | `V250_Net10` | `V250_SpSW10` | `V50_Cln10` | `V50_SpSW10` | `FV_Mic10 / MedR / SpSWfv` | 关键 Wilcoxon (`vs R1`) |
+|---|---|---:|---:|---:|---:|---:|---:|---|---|
+| **Listen `N=58`** (`test=190,580`) | `R1_WordOnly` | 12.64% | 4.09% | +8.56pp | 12.69% | 39.85% | 39.59% | — | — |
+| **Listen `N=58`** | **`A_V1_NoShift`** | **17.54%** | **5.40%** | **+12.14pp** | **14.00%** | **47.28%** | **42.59%** | `10.00% / 354 / 6.71%` | `V250.Cln +4.91pp (57/58, p=3.7e-11)` · `SpSW +1.36pp (p=4.5e-08)` |
+| **Read `N=50`** (`test=145,349`) | `R1_WordOnly` | 26.89% | 4.05% | +22.84pp | 28.47% | 61.91% | 62.80% | `21.20% / 85.0 / 22.50%` | — |
+| **Read `N=50`** | **`A_V1_NoShift`** | **28.31%** | **4.19%** | **+24.12pp** | **29.89%** | **62.58%** | **64.66%** | **`23.46% / 82.0 / 24.79%`** | 全指标显著：`V250.SpSW +1.58pp (p=1.5e-08)` · **`FV.Cln +2.26pp (48/50, p=9.3e-10)`** · **`SpSWfv +2.29pp (46/50, p=3.0e-13)`** |
+
+- 导出锚点：
+  - Listen: `/content/drive/MyDrive/BrainDecoding_v2/exports/pallier2025_n58_protocol_a_dascoli_compare_seed0.json`
+  - Read: `/content/drive/MyDrive/BrainDecoding_v2/exports/pallier2025_read_n50_protocol_a_dascoli_compare_seed0.json`
+
+---
+
+### 3.3 跨模态无捷径核心结论汇总（108 被试双模态 × 双协议）
+
+| 模态 / 数据集 | 协议 | `ΔV250_Cln` | `ΔV250_Sh`（捷径抬升） | `ΔV250_Net` | `ΔV250_SpSW`（零重叠真语义） | `SpSW / Cln` 留存比 |
+|---|---|---:|---:|---:|---:|---:|
+| **Listen（58 被试，自然语速）** | **主协议 B (`3.0 s`)** | **`+6.32pp`** (`p=3.5e-11`) | `+1.16pp` | **`+5.13pp`** | **`+1.51pp`** (`p=5.6e-06`) | 24% |
+| **Listen（58 被试，自然语速）** | 辅助协议 A (`1.0 s`) | **`+4.91pp`** (`p=3.7e-11`) | `+1.31pp` | **`+3.59pp`** | **`+1.36pp`** (`p=4.5e-08`) | 28% |
+| **Read（50 被试，固定节拍 RSVP）** | **主协议 B (`3.0 s`)** | **`+2.19pp`** (`p=2.3e-10`) | **`+0.14pp` (≈0)** | **`+2.05pp`** | **`+2.41pp`** (`p=3.1e-09`) | **110%** |
+| **Read（50 被试，固定节拍 RSVP）** | 辅助协议 A (`1.0 s`) | **`+1.41pp`** (`p=5.8e-08`) | **`+0.14pp` (≈0)** | **`+1.23pp`** | **`+1.58pp`** (`p=1.5e-08`) | **112%** |
+
+> **科学结论**：在视觉固定节拍 RSVP（无句内时长捷径、无声学协同发音）下，`V1_NoShift` 的错位捷径几乎归零（`ΔSh = +0.14pp`），同时零重叠 `SpSW` 不仅 100% 留存且超越 Clean（`+2.41pp` / `+1.58pp`），直接证明该轻量一元加性跨词编码器捕获的是**模态无关的真实跨词语义上下文整合**，而非时间/词长捷径。
+
+---
+
+## 4. 主协议标准复现入口
+
+```bash
+# 1. 派生主协议 B (d'Ascoli 80/10/10 句级哈希零泄漏划分)
+python -u scripts/derive_dascoli_split.py --dataset pallier2025_full --download-extra-info --update-source-events
+python -u scripts/derive_dascoli_split.py --dataset pallier2025_read --download-extra-info --update-source-events
+
+# 2. 训练 Stage-1 主基线 (B1_BrainModule) 与 Stage-2 主方法 (B4_V1_NoShift)
+python -u -m braindecoding train --config configs/training/pallier2025_full_dascoli_word_encoder.yaml \
+  --exp-tag proto_b_dascoli_b1_word --seed 0 --require-cache --resume auto
+python -u -m braindecoding train --config configs/training/pallier2025_full_protocol_b_salience_additive_noshift.yaml \
+  --exp-tag proto_b_dascoli_b4_v1_noshift --word-exp-tag proto_b_dascoli_b1_word --seed 0 --require-cache --resume auto
+
+python -u -m braindecoding train --config configs/training/pallier2025_read_dascoli_word_encoder.yaml \
+  --exp-tag proto_b_read_b1_word --seed 0 --require-cache --resume auto
+python -u -m braindecoding train --config configs/training/pallier2025_read_protocol_b_salience_additive_noshift.yaml \
+  --exp-tag proto_b_read_b4_v1_noshift --word-exp-tag proto_b_read_b1_word --seed 0 --require-cache --resume auto
+
+# 3. 主协议统一对比评估 (V=250 + V=50 + Full-Vocab + Pre-Roll + SpSW + Wilcoxon + test-freq)
+python -u scripts/evaluate_dascoli_comparison.py \
+  --dataset pallier2025_full --event-table data/cache/derived/pallier2025_full/events/events_dascoli_80_10_10.csv \
+  --model B1_BrainModule=<B1_ckpt> --model B4_V1_NoShift=<B4_ckpt> \
+  --split test --seed 0 --vocab-sizes 250,50 --include-full-vocab \
+  --shift-seconds=-10,-20,-30,-40 --preroll-seconds 55.0 --min-gap-seconds 10.0
+```
+
+- Colab 全流程 Notebook：
+  - Listen（58 被试）：`scripts/colab/train_pallier.ipynb`
+  - Read（50 被试）：`scripts/colab/train_pallier_read.ipynb`

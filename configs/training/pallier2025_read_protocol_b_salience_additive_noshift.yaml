@@ -1,0 +1,14 @@
+# 正式实验主协议（Protocol B）+ 正式实验主方法（V1_NoShift）— LittlePrinceRead (pallier2025_read, 50 被试)
+# 冻结 Stage-1 B1_BrainModule (3.0s, d'Ascoli 80/10/10, STI101 硬件触发对齐) + 1 层纯词内一元门控加性编码器 SalienceGatedAdditiveEncoder
+# 纯 Clean SigLIP（无需传 --no-siamese-debiased，默认关闭错位支路并保留冻结 CNN 单路预提取）
+# 启动命令：
+#   python -u -m braindecoding train \
+#     --config configs/training/pallier2025_read_protocol_b_salience_additive_noshift.yaml \
+#     --exp-tag proto_b_read_b4_v1_noshift --word-exp-tag proto_b_read_b1_word \
+#     --seed 0 --require-cache --resume auto
+extends: ./siamese_debiased/pallier2025_read_dascoli_salience_additive_context.yaml
+
+siamese_debiased:
+  enabled: false
+  preextract_frozen_cnn: true
+  cache_preextracted_to_disk: true

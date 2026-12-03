@@ -1,13 +1,13 @@
 {
   "version": 1,
   "created_at": "2026-10-17T17:42:27Z",
-  "updated_at": "2026-12-01T14:31:17Z",
+  "updated_at": "2026-12-03T04:40:30Z",
   "files": {
     ".agents/skills/stage2-context-architecture-experiments/SKILL.md": {
       "role": "index",
-      "sha256": "a0b5aeeb6e63f92713e7b3f1ef5074899ff3e3295b4ecd5f7de422f6abf46b4e",
-      "size": 6444,
-      "normalized_sha256": "a0b5aeeb6e63f92713e7b3f1ef5074899ff3e3295b4ecd5f7de422f6abf46b4e"
+      "sha256": "ad7f3e0e90d12db5ce437cc259082992798d83f24bd53e121a1c961c8274d64d",
+      "size": 14969,
+      "normalized_sha256": "ad7f3e0e90d12db5ce437cc259082992798d83f24bd53e121a1c961c8274d64d"
     },
     ".gitattributes": {
       "role": "index",
@@ -23,21 +23,21 @@
     },
     "AGENTS.md": {
       "role": "index",
-      "sha256": "c3130c9076c70c46664502bd33931422a154c55b7a428ff8334e1ae837f12b48",
-      "size": 18683,
-      "normalized_sha256": "c3130c9076c70c46664502bd33931422a154c55b7a428ff8334e1ae837f12b48"
+      "sha256": "64ae9e17128b0e6f655769db449925f4648121baa8be335a1f6b3484b6a733fc",
+      "size": 19368,
+      "normalized_sha256": "64ae9e17128b0e6f655769db449925f4648121baa8be335a1f6b3484b6a733fc"
     },
     "README.md": {
       "role": "index",
-      "sha256": "cd4ce36acabf758362e5aecba82a0ae3665a1832c8520aaf5d5a30aa09252147",
-      "size": 7737,
-      "normalized_sha256": "cd4ce36acabf758362e5aecba82a0ae3665a1832c8520aaf5d5a30aa09252147"
+      "sha256": "840e577fe7aeed35c3e1d8ea84077a1e1fe7b379dede96c5109b766d8b74ed47",
+      "size": 8916,
+      "normalized_sha256": "840e577fe7aeed35c3e1d8ea84077a1e1fe7b379dede96c5109b766d8b74ed47"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "a7c756fa974d1ce02820669b8e6dc97bc93674bcb805e46794c23dac16a1dbb8",
-      "size": 50723,
-      "normalized_sha256": "a7c756fa974d1ce02820669b8e6dc97bc93674bcb805e46794c23dac16a1dbb8"
+      "sha256": "d353ac30486fe72888f88a1ea3eb8085bb126b27418225cd9e7187460d589cd4",
+      "size": 50954,
+      "normalized_sha256": "d353ac30486fe72888f88a1ea3eb8085bb126b27418225cd9e7187460d589cd4"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -503,9 +503,9 @@
     },
     "braindecoding/training/debiased_losses.py": {
       "role": "index",
-      "sha256": "8f40cec8ff4141dca6fefd970b2db8d7d0c6a746d87e407386f07d8576dc446f",
-      "size": 49042,
-      "normalized_sha256": "8f40cec8ff4141dca6fefd970b2db8d7d0c6a746d87e407386f07d8576dc446f"
+      "sha256": "c4201a9e2034ffcd915d73fb0ac3e7bee4ee63c2188a4c32d9f54c86af188966",
+      "size": 49581,
+      "normalized_sha256": "c4201a9e2034ffcd915d73fb0ac3e7bee4ee63c2188a4c32d9f54c86af188966"
     },
     "braindecoding/training/debiased_padded_forward.py": {
       "role": "index",

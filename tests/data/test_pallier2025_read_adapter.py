@@ -686,6 +686,55 @@ def test_pallier2025_read_configs_and_colab_notebook() -> None:
         assert "pallier2025_read" in cfg_ctx["cache"]["meg_dir"]
         assert "pallier2025_full" not in cfg_ctx["cache"]["meg_dir"]
 
+    for ds_name, cfg_rel, parent_rel in (
+        (
+            "pallier2025_full",
+            "configs/training/pallier2025_full_protocol_b_salience_additive_noshift.yaml",
+            "configs/training/siamese_debiased/pallier2025_full_dascoli_salience_additive_context.yaml",
+        ),
+        (
+            "pallier2025_read",
+            "configs/training/pallier2025_read_protocol_b_salience_additive_noshift.yaml",
+            "configs/training/siamese_debiased/pallier2025_read_dascoli_salience_additive_context.yaml",
+        ),
+    ):
+        cfg_primary, _ = build_workflow_config(
+            ds_name,
+            config_path=cfg_rel,
+            seed=0,
+        )
+        cfg_parent_noshift, _ = build_workflow_config(
+            ds_name,
+            config_path=parent_rel,
+            seed=0,
+            siamese_debiased=False,
+        )
+        assert cfg_primary["experiment"]["dataset"] == ds_name
+        assert cfg_primary["dataset"]["split_policy"] == "dascoli_sequence_hash"
+        assert cfg_primary["dataset"]["window_seconds"] == pytest.approx(3.0)
+        assert cfg_primary["dataset"]["baseline_seconds"] == pytest.approx(0.5)
+        assert cfg_primary["dataset"]["clamp"] == pytest.approx(5.0)
+        assert cfg_primary["model"]["transformer"]["architecture"] == "salience_gated_additive"
+        assert cfg_primary["model"]["transformer"]["residual_max_norm"] == pytest.approx(0.65)
+        assert cfg_primary["training"]["early_stop_metric"] == "vocab250"
+        assert cfg_primary["training"]["freeze_brain_encoder_epochs"] >= cfg_primary["training"]["epochs"]
+        assert cfg_primary["siamese_debiased"]["enabled"] is False
+        assert cfg_primary["siamese_debiased"]["preextract_frozen_cnn"] is True
+        assert cfg_primary["siamese_debiased"] == cfg_parent_noshift["siamese_debiased"]
+        assert cfg_primary["model"] == cfg_parent_noshift["model"]
+        assert cfg_primary["dataset"] == cfg_parent_noshift["dataset"]
+        assert Path(cfg_primary["cache"]["event_table"]).as_posix().endswith(
+            f"{ds_name}/events/events_dascoli_80_10_10.csv"
+        )
+        # 显式 CLI 传入 debias_mode 仍优先覆写 YAML enabled: false
+        cfg_cli_override, _ = build_workflow_config(
+            ds_name,
+            config_path=cfg_rel,
+            seed=0,
+            debias_mode="null_space",
+        )
+        assert cfg_cli_override["siamese_debiased"]["enabled"] is True
+
     nb_path = PROJECT_ROOT / "scripts" / "colab" / "train_pallier_read.ipynb"
     assert nb_path.is_file()
     nb = json.loads(nb_path.read_text(encoding="utf-8"))

@@ -180,11 +180,11 @@ def resolve_siamese_debiased_config(
         "BRAINDECODING_NULL_SPACE_VOCAB_FREQ_ALPHA", ""
     ).strip()
 
-    explicit_debias_mode = (
-        _normalize_debias_mode(debias_mode)
-        or _normalize_debias_mode(env_debias_mode)
-        or _normalize_debias_mode(raw_block.get("debias_mode"))
-    )
+    cli_or_env_debias_mode = _normalize_debias_mode(
+        debias_mode
+    ) or _normalize_debias_mode(env_debias_mode)
+    yaml_debias_mode = _normalize_debias_mode(raw_block.get("debias_mode"))
+    explicit_debias_mode = cli_or_env_debias_mode or yaml_debias_mode
     explicit_shift_mode = (
         _normalize_shift_mode(shift_mode)
         or _normalize_shift_mode(env_shift_mode)
@@ -196,6 +196,11 @@ def resolve_siamese_debiased_config(
     explicit_lambda_delta = (
         lambda_delta if lambda_delta is not None else lambda_delta_null
     )
+    yaml_enabled_explicit_false = (
+        "enabled" in raw_block
+        and raw_block["enabled"] is not None
+        and not bool(raw_block["enabled"])
+    )
     enabled = (
         bool(siamese_debiased)
         if siamese_debiased is not None
@@ -205,8 +210,8 @@ def resolve_siamese_debiased_config(
             else bool(raw_block.get("enabled", False))
         )
     )
-    if (
-        explicit_debias_mode is not None
+    has_cli_or_env_debias_override = bool(
+        cli_or_env_debias_mode is not None
         or explicit_eta is not None
         or env_eta
         or eta_delta is not None
@@ -217,8 +222,12 @@ def resolve_siamese_debiased_config(
         or env_lambda_delta
         or lambda_distill is not None
         or env_lambda_distill
+    )
+    if has_cli_or_env_debias_override or (
+        yaml_debias_mode is not None and not yaml_enabled_explicit_false
     ):
-        # 显式传入了去偏模式或正则超参时自动启用孪生去偏
+        # 显式传入了去偏模式或正则超参时自动启用孪生去偏；
+        # 若 YAML 显式声明 enabled: false 且无 CLI/环境变量覆写，则尊重 YAML 关闭意图（适配 extends 继承覆写）。
         if siamese_debiased is not False and env_enabled is not False:
             enabled = True
 
