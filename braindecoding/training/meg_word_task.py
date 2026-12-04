@@ -45,9 +45,11 @@ def load_config(path=None) -> dict:
     """载入实验配置并解析派生数据与输出路径。"""
     config_path = project_path(path or DEFAULT_CONFIG)
     config = resolve_experiment_config(load_yaml_with_extends(config_path))
-    for key in ("event_table", "meg_dir", "text_embeddings"):
+    for key in ("event_table", "meg_dir", "eeg_dir", "text_embeddings"):
         if key in config.get("cache", {}):
             config["cache"][key] = str(project_path(config["cache"][key]))
+    if "meg_dir" not in config.get("cache", {}) and "eeg_dir" in config.get("cache", {}):
+        config["cache"]["meg_dir"] = config["cache"]["eeg_dir"]
     for key in ("split_manifest", "qc_artifact", "layout_path"):
         if config.get("dataset", {}).get(key):
             config["dataset"][key] = str(project_path(config["dataset"][key]))

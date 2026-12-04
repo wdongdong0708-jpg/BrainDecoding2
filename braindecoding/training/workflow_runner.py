@@ -55,6 +55,7 @@ from braindecoding.data.word_window_dataset import (
     RUNTIME_CONTEXT_COLUMN,
     extract_ordered_subjects,
     format_subject_id,
+    resolve_run_signal_paths,
 )
 from braindecoding.evaluation.retrieval_metrics import (
     fixed_vocabulary_retrieval_metrics,
@@ -101,6 +102,7 @@ DATASETS: tuple[str, ...] = (
     "pallier2025_read",
     "libribrain100",
     "armeni2022",
+    "broderick2018",
 )
 from braindecoding.training.training_runtime import (
     capture_random_state,
@@ -134,6 +136,7 @@ _FALLBACK_SUBJECTS: dict[str, tuple[str, ...]] = {
     "pallier2025_read": tuple(f"sub-{idx:02d}" for idx in range(1, 51)),
     "libribrain100": ("sub-0",),
     "armeni2022": ("sub-001", "sub-002", "sub-003"),
+    "broderick2018": tuple(f"sub-{idx:02d}" for idx in range(1, 20)),
 }
 
 WORKFLOW_STAGES: tuple[str, ...] = (
@@ -184,6 +187,8 @@ DEFAULT_STAGE_CONFIGS: dict[tuple[str, str], str] = {
     ("libribrain100", "context"): "configs/training/libribrain100_context_transformer.yaml",
     ("libribrain100", "revision"): "configs/training/libribrain100_prefix_revision.yaml",
     ("libribrain100", "prefix_revision"): "configs/training/libribrain100_prefix_revision.yaml",
+    ("broderick2018", "word"): "configs/training/broderick2018_dascoli_word_encoder.yaml",
+    ("broderick2018", "context"): "configs/training/broderick2018_protocol_b_salience_additive_noshift.yaml",
 }
 
 _PNPL_DEFAULT_RAW_SUBDIRS: dict[str, str] = {
@@ -1319,8 +1324,8 @@ def verify_cache_ready(cfg: dict, *, splits: tuple[str, ...] = ("train", "val"))
             .itertuples(index=False)
         )
         for recording_id, subj, run in recordings:
-            signal_path, sidecar_path = pallier2025._signal_product_paths(
-                signal_dir, str(subj), str(run)
+            signal_path, sidecar_path = resolve_run_signal_paths(
+                signal_dir, str(subj), str(run), dataset_id=dataset
             )
             if not signal_path.is_file() or not sidecar_path.is_file():
                 raise FileNotFoundError(
@@ -1819,6 +1824,29 @@ def run_cache_workflow(
                 from braindecoding.data.dataset_builder import build_dataset
 
                 build_dataset("pallier2025", events=True, force=force)
+        elif ds_name == "broderick2018":
+            if force or not event_path.is_file() or missing_requested_subjects:
+                from braindecoding.data.broderick2018_dataset import (
+                    materialize_broderick2018_dataset,
+                )
+
+                raw_candidate = (
+                    project_path(pnpl_root)
+                    if pnpl_root is not None
+                    else (
+                        project_path(cfg["dataset"]["root"])
+                        if (cfg.get("dataset") or {}).get("root")
+                        else data_root() / "Broderick2018_NaturalSpeech"
+                    )
+                )
+                pnpl_materialization = materialize_broderick2018_dataset(
+                    raw_candidate,
+                    event_path.parents[1],
+                    dataset_config=cfg.get("dataset"),
+                    text_embedding_config=cfg.get("text_embedding"),
+                    subjects=list(selected_subjects),
+                    force=force,
+                )
         elif (
             force
             or not event_path.is_file()

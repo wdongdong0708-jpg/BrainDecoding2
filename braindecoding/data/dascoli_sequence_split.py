@@ -54,7 +54,7 @@ DEFAULT_DASCOLI_RATIOS: dict[str, float] = {
 }
 DEFAULT_DASCOLI_SPLIT_SEED: float = 0.0
 DEFAULT_DERIVED_FILENAME = "events_dascoli_80_10_10.csv"
-_PART_SUFFIX_RE = re.compile(r"-part-\d+$")
+_PART_SUFFIX_RE = re.compile(r"(?:-part-\d+|-c\d+)$")
 _SUBJECT_SEGMENT_RE = re.compile(r"(?:^|\|)sub-[^|]+(?=\||$)")
 _RUN_NUMBER_RE = re.compile(r"run-(\d+)", re.IGNORECASE)
 
@@ -713,7 +713,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dataset",
         default="pallier2025_full",
-        help="数据集名称（默认：pallier2025_full；亦支持 pallier2025_read）。",
+        help="数据集名称（默认：pallier2025_full；亦支持 pallier2025_read 与 broderick2018）。",
     )
     parser.add_argument(
         "--source-event-table",

@@ -32,6 +32,7 @@ MEG_DATASET_CHOICES: tuple[str, ...] = (
     "pallier2025_read",
     "libribrain100",
     "armeni2022",
+    "broderick2018",
 )
 DEFAULT_DATASET: str = "pallier2025"
 

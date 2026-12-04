@@ -1127,7 +1127,11 @@ def export_neural_vocabulary_scores(
     language = (
         "fr"
         if str(dataset).startswith("pallier2025")
-        else ("en" if str(dataset) in {"libribrain100", "armeni2022"} else "zh")
+        else (
+            "en"
+            if str(dataset) in {"libribrain100", "armeni2022", "broderick2018"}
+            else "zh"
+        )
     )
 
     def _build_cms_metadata() -> dict[str, Any]:

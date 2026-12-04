@@ -28,7 +28,7 @@ CORE_LEGACY_COLUMNS = {
 
 
 def canonical_cache_paths(dataset: str) -> dict[str, str]:
-    """返回 canonical 实验唯一允许使用的 derived 数据位置（纯 MEG 仓库）。"""
+    """返回 canonical 实验唯一允许使用的 derived 数据位置（MEG 与 Broderick2018 EEG）。"""
     dataset = str(dataset)
     if dataset in {
         "pallier2025",
@@ -42,6 +42,14 @@ def canonical_cache_paths(dataset: str) -> dict[str, str]:
             "meg_dir": f"data/cache/derived/{dataset}/signals/meg_50hz",
             "text_embeddings": (
                 f"data/cache/derived/{dataset}/text/t5_large_layer_0_5/embeddings.npz"
+            ),
+        }
+    if dataset == "broderick2018":
+        return {
+            "event_table": "data/cache/derived/broderick2018/events/events.csv",
+            "meg_dir": "data/cache/derived/broderick2018/signals/eeg_50hz",
+            "text_embeddings": (
+                "data/cache/derived/broderick2018/text/t5_large_layer_0_5/embeddings.npz"
             ),
         }
     raise ValueError(f"没有为数据集定义 canonical derived 路径：{dataset}")

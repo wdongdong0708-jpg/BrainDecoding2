@@ -31,6 +31,9 @@ MODALITY_TO_DATASET = {
     "littleprince_read": "pallier2025_read",
     "libribrain100": "libribrain100",
     "armeni2022": "armeni2022",
+    "broderick": "broderick2018",
+    "broderick2018": "broderick2018",
+    "eeg_en": "broderick2018",
     "all": "all",
 }
 
@@ -55,6 +58,8 @@ def resolve_archive_path(
         return Path(archive).resolve()
     base_dir = Path(archive_dir) if archive_dir else Path("archives")
     clean_mod = str(modality or "meg").strip().lower()
+    if clean_mod in {"broderick", "broderick2018", "eeg_en"}:
+        return (base_dir / "features_broderick2018.tar").resolve()
     return (base_dir / f"features_{clean_mod}.tar").resolve()
 
 

@@ -24,7 +24,10 @@ import torch
 from torch.utils.data import Dataset
 
 from braindecoding.data.event_table import CORE_EVENT_COLUMNS
-from braindecoding.data.sensor_coordinates import vectorview_channel_positions
+from braindecoding.data.sensor_coordinates import (
+    biosemi128_channel_positions,
+    vectorview_channel_positions,
+)
 import braindecoding.data.text_embeddings as text_data
 
 
@@ -237,6 +240,34 @@ def pallier_legacy_signal_paths(
     return signal_path, signal_path.with_suffix(".json")
 
 
+def broderick_eeg_signal_paths(
+    cache_dir: str | Path, subject: str, run: str
+) -> tuple[Path, Path]:
+    """返回 Broderick2018 派生 50 Hz 128 导 EEG 信号及其 sidecar 路径。"""
+    stem = f"{subject}_{run}_eeg"
+    signal_path = Path(cache_dir) / str(subject) / f"{stem}.npy"
+    return signal_path, signal_path.with_suffix(".json")
+
+
+def resolve_run_signal_paths(
+    cache_dir: str | Path,
+    subject: str,
+    run: str,
+    *,
+    dataset_id: str = "",
+) -> tuple[Path, Path]:
+    """在事件表不含 ``信号相对路径`` 列时，按数据集或磁盘命中的方式解析 ``(subject, run)`` 信号路径。"""
+    if str(dataset_id).strip().lower() == "broderick2018":
+        return broderick_eeg_signal_paths(cache_dir, subject, run)
+    pallier_sig, pallier_meta = pallier_legacy_signal_paths(cache_dir, subject, run)
+    if pallier_sig.is_file():
+        return pallier_sig, pallier_meta
+    broderick_sig, broderick_meta = broderick_eeg_signal_paths(cache_dir, subject, run)
+    if broderick_sig.is_file():
+        return broderick_sig, broderick_meta
+    return pallier_sig, pallier_meta
+
+
 # 58 被试 × 9 run = 522 条记录；缓存上限须大于全量记录数以防跨被试批采样触发高频 mmap 抖动。
 @lru_cache(maxsize=1024)
 def open_derived_signal(path: str) -> np.ndarray:
@@ -370,7 +401,7 @@ def resolve_meg_channel_positions(
     layout_path: str | Path | None = None,
     sensor_xyz: Sequence[Sequence[float]] | None = None,
 ) -> np.ndarray:
-    """按 Vectorview -> CTF275 -> sidecar 3D 坐标投影 -> 单位圆兜底解析 2D 传感器位置。"""
+    """按 Vectorview -> CTF275 -> BioSemi128 -> sidecar 3D 坐标投影 -> 单位圆兜底解析 2D 传感器位置。"""
     names = [str(name) for name in channel_names]
     try:
         return vectorview_channel_positions(names, layout_path=layout_path)
@@ -400,6 +431,11 @@ def resolve_meg_channel_positions(
                 lower = coords.min(axis=0, keepdims=True)
                 span = coords.max(axis=0, keepdims=True) - lower
                 return ((coords - lower) / np.maximum(span, 1e-8)).astype(np.float32)
+
+    try:
+        return biosemi128_channel_positions(names)
+    except (ImportError, KeyError):
+        pass
 
     if sensor_xyz is not None and len(sensor_xyz) == len(names):
         xyz = np.asarray(sensor_xyz, dtype=np.float32)
@@ -835,7 +871,12 @@ class WordWindowDataset(Dataset):
         if relpath:
             sig_path = self.meg_cache_dir / str(relpath)
             return sig_path, sig_path.with_suffix(".json")
-        return pallier_legacy_signal_paths(self.meg_cache_dir, subject, run)
+        return resolve_run_signal_paths(
+            self.meg_cache_dir,
+            subject,
+            run,
+            dataset_id=str(self.dataset_config.get("id") or ""),
+        )
 
     def _load_signal_metadata(
         self,

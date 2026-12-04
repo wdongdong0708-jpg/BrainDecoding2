@@ -1946,8 +1946,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dataset",
         required=True,
-        choices=("libribrain100", "pallier2025_full", "pallier2025_read", "pallier2025", "armeni2022"),
-        help="目标 MEG 数据集名称",
+        choices=(
+            "libribrain100",
+            "pallier2025_full",
+            "pallier2025_read",
+            "pallier2025",
+            "armeni2022",
+            "broderick2018",
+        ),
+        help="目标 MEG/EEG 数据集名称",
     )
     parser.add_argument(
         "--model",
