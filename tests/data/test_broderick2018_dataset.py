@@ -40,6 +40,7 @@ from braindecoding.data.word_window_dataset import (
 )
 from braindecoding.evaluation import duration_shortcut_diagnostics
 from braindecoding.evaluation.dascoli_comparison_evaluation import (
+    _resolve_ckpt_text_embedding_override,
     run_dascoli_comparison_evaluation,
 )
 from braindecoding.models import build_brain_embedding_model
@@ -590,4 +591,45 @@ def test_broderick2018_dascoli_comparison_eval_end_to_end(
     assert len(report["summary_table"]) == 2
     assert "full_vocab" in report
     assert len(report["full_vocab"]["summary_rows"]) == 2
+
+    # 回归测试：跨机器非默认文本嵌入路径继承 + 跨嵌入哈希混评拦截
+    alt_emb = paths["cache_root"] / "broderick2018" / "text" / "alt_embed_v1" / "embeddings.npz"
+    alt_emb.parent.mkdir(parents=True, exist_ok=True)
+    alt_emb.write_bytes(b"placeholder")
+    alt_cfg = {"model_name": "BAAI/bge-m3", "embedding_dimension": 1024}
+    inherited_path, inherited_cfg = _resolve_ckpt_text_embedding_override(
+        {
+            "text_embedding_config": alt_cfg,
+            "config": {
+                "cache": {
+                    "text_embeddings": "/content/BrainDecoding/data/cache/derived/broderick2018/text/alt_embed_v1/embeddings.npz"
+                }
+            },
+        },
+        b1_cfg,
+    )
+    assert inherited_path is not None and Path(inherited_path) == alt_emb
+    assert inherited_cfg == alt_cfg
+
+    ckpt_mismatch = tmp_path / "b4_mismatch.ckpt"
+    raw_b1 = torch.load(ckpt_b1, map_location="cpu", weights_only=False)
+    raw_b4 = torch.load(ckpt_b4, map_location="cpu", weights_only=False)
+    raw_b1["embedding_sha256"] = "a" * 64
+    raw_b4["embedding_sha256"] = "b" * 64
+    torch.save(raw_b1, ckpt_b1)
+    torch.save(raw_b4, ckpt_mismatch)
+    with pytest.raises(ValueError, match="严禁跨嵌入空间混评"):
+        run_dascoli_comparison_evaluation(
+            dataset="broderick2018",
+            event_table=dascoli_csv,
+            model_specs=[("B1", ckpt_b1), ("B4_bad", ckpt_mismatch)],
+            split="test",
+            seed=0,
+            shift_seconds=(-10.0,),
+            preroll_seconds=25.0,
+            min_gap_seconds=1.0,
+            eval_batch_size=32,
+            precision="fp32",
+            require_cache=True,
+        )
 

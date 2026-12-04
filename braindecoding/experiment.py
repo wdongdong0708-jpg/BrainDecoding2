@@ -161,10 +161,15 @@ def resolve_experiment_config(config, output_root=None):
         "libribrain100",
         "pallier2025",
     }:
-        # 只有 canonical 词级配置改用 derived；legacy 配置仍保留原缓存路径。
+        # 只有 canonical 词级配置缺省或仍指向旧非 derived 路径时注入默认值；
+        # 显式声明的 derived 变体（如 events_dascoli_80_10_10.csv）必须原样保留。
         from braindecoding.data.derived_cache import canonical_cache_paths
 
-        resolved.setdefault("cache", {}).update(canonical_cache_paths(dataset_name))
+        cache_block = resolved.setdefault("cache", {})
+        for cache_key, canon_val in canonical_cache_paths(dataset_name).items():
+            existing = str(cache_block.get(cache_key) or "").replace("\\", "/")
+            if not existing or "data/cache/derived/" not in existing:
+                cache_block[cache_key] = canon_val
         if dataset_name in {
             "chineseeeg2_littleprince",
             "smn4lang",

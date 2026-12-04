@@ -372,3 +372,45 @@ def test_canonical_base_files_are_explicitly_non_runnable():
             experiment_identity(config)
 
 
+def test_resolve_experiment_config_preserves_explicit_derived_variants():
+    config = _minimal_config()
+    config["experiment"]["dataset"] = "pallier2025"
+    config["cache"] = {
+        "event_table": "data/cache/derived/pallier2025/events/events_dascoli_80_10_10.csv",
+        "text_embeddings": "data/cache/derived/pallier2025/text/bge_m3_v1/embeddings.npz",
+    }
+    resolved = resolve_experiment_config(config)
+    assert resolved["cache"]["event_table"].replace("\\", "/").endswith(
+        "data/cache/derived/pallier2025/events/events_dascoli_80_10_10.csv"
+    )
+    assert resolved["cache"]["text_embeddings"].replace("\\", "/").endswith(
+        "data/cache/derived/pallier2025/text/bge_m3_v1/embeddings.npz"
+    )
+    # 缺失键仍补齐 canonical 默认值
+    assert "meg_dir" in resolved["cache"]
+
+
+def test_workflow_config_does_not_hijack_mt5_cache_as_t5_large(tmp_path):
+    from braindecoding.training.workflow_runner import build_workflow_config
+
+    cfg_yaml = tmp_path / "mt5_probe.yaml"
+    cfg_yaml.write_text(
+        "\n".join(
+            [
+                "extends: configs/training/broderick2018_dascoli_word_encoder.yaml",
+                "cache:",
+                "  text_embeddings: data/cache/derived/broderick2018/text/mt5_large_layer_0_5/embeddings.npz",
+                "text_embedding:",
+                "  model_name: google/mt5-large",
+                "  layer_fraction: 0.5",
+                "  embedding_dimension: 1024",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cfg, _ = build_workflow_config(config_path=cfg_yaml, seed=0)
+    assert cfg["text_embedding"]["model_name"] == "google/mt5-large"
+
+
+

@@ -891,7 +891,11 @@ def build_workflow_config(
     cfg["dataset"]["id"] = dataset
 
     text_cache_norm = str(cfg["cache"].get("text_embeddings", "")).replace("\\", "/")
-    if "t5_large_layer_0_5" in text_cache_norm or str(
+    is_t5_large_cache = (
+        "/t5_large_layer_0_5/" in text_cache_norm
+        or text_cache_norm.startswith("t5_large_layer_0_5/")
+    )
+    if is_t5_large_cache or str(
         cfg.get("text_embedding", {}).get("model_name", "")
     ) == "t5-large":
         te = dict(cfg.get("text_embedding", {}))

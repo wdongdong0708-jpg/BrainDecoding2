@@ -3,16 +3,16 @@ name: stage2-context-architecture-experiments
 description: >-
   Guides Stage-2 cross-word context architecture design, progressive ablation gating,
   Clean-vs-SpSW trade-off diagnosis, and Colab T4/L4 pre-extraction troubleshooting
-  in the BrainDecoding MEG project under the official Primary Protocol B (3.0s +
-  d'Ascoli 80/10/10) and Primary Method V1_NoShift across LittlePrinceListen (N=58)
-  and LittlePrinceRead (N=50). Use whenever designing, modifying, debugging, or
-  evaluating Stage-2 context encoders, debiasing/loss/augmentation upgrades, or Colab
-  Stage-2 runs.
+  in the BrainDecoding MEG/EEG project under the official Primary Protocol B (3.0s +
+  d'Ascoli 80/10/10) and Primary Method V1_NoShift across LittlePrinceListen (N=58),
+  LittlePrinceRead (N=50), and Broderick2018 EEG (N=19). Use whenever designing,
+  modifying, debugging, or evaluating Stage-2 context encoders, debiasing/loss/augmentation
+  upgrades, or Colab Stage-2 runs.
 ---
 
 # BrainDecoding Stage-2 跨词架构实验与运行规范
 
-本 Skill 定义并固化当前仓库的**正式实验主协议（Protocol B）**与**正式实验主方法（`V1_NoShift`）**，沉淀自双模态 108 名独立 MEG 受试者——`pallier2025_full`（Listen 听觉自然语流，58 被试）与 `pallier2025_read`（Read 视觉 RSVP 阅读，50 被试）——的全量实验与运行排错，用于避免重复踩坑并规范后续一切 Stage-2 迭代与论文实验。
+本 Skill 定义并固化当前仓库的**正式实验主协议（Protocol B）**与**正式实验主方法（`V1_NoShift`）**，沉淀自双模态 × 双设备 × 双语种 **127 名独立受试者**——`pallier2025_full`（Listen 法语听觉 MEG，58 被试）、`pallier2025_read`（Read 法语视觉 RSVP MEG，50 被试）与 `broderick2018`（Broderick 2018 英语 128 导 BioSemi EEG，19 被试）——的全量实验与运行排错，用于避免重复踩坑并规范后续一切 Stage-2 迭代与论文实验。
 
 ---
 
@@ -22,9 +22,10 @@ description: >-
 - **实验主协议（Primary Protocol）：Protocol B（d'Ascoli 对齐 `3.0 s` + `80/10/10` 句级哈希零泄漏划分）**
   - **信号与切窗**：`0.1–40 Hz` 带通 → `50 Hz` 重采样 → 按录音逐通道 `RobustScaler`；窗口 `3.0 s`（`150` 采样点，`start_offset=0.0 s`），窗口前 `0.5 s` 基线扣除，`clamp=5.0`；目标词向量为冻结 `t5-large` 第 12 层（`layer_fraction=0.5`, `d=1024`, $\ell_2$ 归一化）。
   - **划分契约**：基于官方 `extra_info.tsv` 对齐的句级确定性 SHA-256 哈希 `80/10/10` 划分（`events_dascoli_80_10_10.csv`），连通分量强保证跨划分重复句文本泄漏 `0/0/0`。
-  - **主数据集（双模态 108 被试）**：
-    1. `pallier2025_full`（OpenNeuro `ds007523`, LittlePrinceListen, **58 被试**, `test=77,054` 词）；
-    2. `pallier2025_read`（OpenNeuro `ds007524`, LittlePrinceRead RSVP, **50 被试**, `test=60,766` 词；强制使用 `STI101` 硬件词长触发对齐、清理 `>2048` 偏移并统一 306 通道顺序）。
+  - **主数据集（双模态 × 双设备 × 双语种 127 被试）**：
+    1. `pallier2025_full`（OpenNeuro `ds007523`, LittlePrinceListen 法语 MEG, **58 被试**, `test=77,054` 词）；
+    2. `pallier2025_read`（OpenNeuro `ds007524`, LittlePrinceRead 法语视觉 RSVP MEG, **50 被试**, `test=60,766` 词；强制使用 `STI101` 硬件词长触发对齐、清理 `>2048` 偏移并统一 306 通道顺序）；
+    3. `broderick2018`（Dryad Natural Speech 英语 128 导 BioSemi EEG, **19 被试**, `test=23,309` 词, `FV |V|=1,356`；`0.1–40 Hz`, 无乳突重参考，剥离 `-cNN` 分块后缀做 `80/10/10` 零泄漏句级哈希划分）。
   - **核心评估与早停口径**：早停锁定 `early_stop_metric: vocab250`（训练集 Top-250 词均衡 Macro Top-10，防长尾方差拖偏）；测试统一评估 **`V=250`（主指标）、`V=50`、`Full-Vocab`（`--include-full-vocab`）** 下的 **`Clean / Pre-Roll Shifted (-10,-20,-30,-40s, preroll=55s) / Net (Cln-Sh) / SpSW (>=10s 零重叠同词拼接)`** + **全被试配对 Wilcoxon 检验** + **独立 `test-freq V=250` 审计**。
 - **辅助验证协议（Auxiliary Validation Protocol）：Protocol A（`1.0 s` 窗 + SimpleB2T 章节划分 `run 1-6/7/8-9`）**
   - 用于验证主方法在**更短词窗（`1.0 s`）**与**跨未见章节分布偏移**下的稳健性，不替代 Protocol B 作为主实验与主消融默认协议。
@@ -37,19 +38,22 @@ description: >-
   - **架构**：冻结 Stage-1 `B1_BrainModule` + 1 层纯词内一元显著性门控加性上下文编码器 `SalienceGatedAdditiveEncoder`（`16×32`, `max_relative_distance=24`, `residual_max_norm=0.65`, `attention_dropout=0.1`），严格保持跨词线性聚合与末段文本锥轴锁。
   - **训练与推理**：纯 Clean SigLIP（`siamese_debiased.enabled=false` 或 `--no-siamese-debiased`，保留 `preextract_frozen_cnn=true` 单路 GPU 预提取极速路径；`AdamW lr=3e-4, wd=0.01, bs=128, 30ep, patience=6, early_stop=vocab250`），训练与测试均为无错位单次前向（$\eta_{\text{eval}}=0.0$）。
   - **标准一键配置**：
-    - Listen 主协议：`configs/training/pallier2025_full_protocol_b_salience_additive_noshift.yaml`（等价于 `pallier2025_full_dascoli_salience_additive_context.yaml --no-siamese-debiased`）
-    - Read 主协议：`configs/training/pallier2025_read_protocol_b_salience_additive_noshift.yaml`（等价于 `pallier2025_read_dascoli_salience_additive_context.yaml --no-siamese-debiased`）
+    - Listen MEG 主协议：`configs/training/pallier2025_full_protocol_b_salience_additive_noshift.yaml`（等价于 `pallier2025_full_dascoli_salience_additive_context.yaml --no-siamese-debiased`）
+    - Read MEG 主协议：`configs/training/pallier2025_read_protocol_b_salience_additive_noshift.yaml`（等价于 `pallier2025_read_dascoli_salience_additive_context.yaml --no-siamese-debiased`）
+    - Broderick EEG 主协议：`configs/training/broderick2018_protocol_b_salience_additive_noshift.yaml`
 
 ### 3. 主协议与辅助协议权威锚点（`seed=0`，后续所有新实验以此为晋级参照）
 
 | 数据集 / 协议 | 模型 | `V250_Cln10` | `V250_Sh10` | `V250_Net10` | `V250_SpSW10` | `V50_Cln10` | `V50_SpSW10` | `FV_Mic10 / MedR / SpSWfv` | 配对 Wilcoxon (`vs Stage-1`) |
 |---|---|---:|---:|---:|---:|---:|---:|---|---|
-| **Listen `N=58` · 主协议 B** | `B1_BrainModule` | 16.32% | 4.41% | +11.91pp | 18.04% | 41.97% | 42.55% | — | 基线（已超原文 `13.55%`） |
-| **Listen `N=58` · 主协议 B** | **`B4_V1_NoShift`** | **22.45%** | **5.57%** | **+16.88pp** | **19.47%** | **48.89%** | **45.60%** | `11.66% / 341 / 9.52%` | `V250.Cln +6.32pp (58/58, p=3.5e-11)` · `Net +5.13pp` · `SpSW +1.51pp (p=5.6e-06)` |
-| **Read `N=50` · 主协议 B** | `B1_BrainModule` | 33.82% | 4.61% | +29.20pp | 33.21% | 65.83% | 65.57% | `25.54% / 79 / 28.45%` | 视觉 RSVP 基线 |
-| **Read `N=50` · 主协议 B** | **`B4_V1_NoShift`** | **36.12%** | **4.75%** | **+31.36pp** | **35.50%** | **66.41%** | **66.54%** | `25.11% / 94 / 28.32%` (`FV_Mac 13.50%`) | `V250.Cln +2.19pp (45/50, p=2.3e-10)` · `Net +2.05pp` · **`SpSW +2.41pp (p=3.1e-09)`** |
-| Listen `N=58` · 辅助协议 A | `R1_WordOnly` → **`A_V1_NoShift`** | `12.64% → 17.54%` | `4.09% → 5.40%` | `+8.56 → +12.14pp` | `12.69% → 14.00%` | `39.85% → 47.28%` | `39.59% → 42.59%` | `10.00% / 354 / 6.71%` | `V250.Cln +4.91pp (57/58, p=3.7e-11)` · `SpSW +1.36pp (p=4.5e-08)` |
-| Read `N=50` · 辅助协议 A | `R1_WordOnly` → **`A_V1_NoShift`** | `26.89% → 28.31%` | `4.05% → 4.19%` | `+22.84 → +24.12pp` | `28.47% → 29.89%` | `61.91% → 62.58%` | `62.80% → 64.66%` | `21.20→23.46% / 85→82 / 22.50→24.79%` | 全指标通杀：`V250.SpSW +1.58pp` · **`FV.Cln +2.26pp (48/50, p=9.3e-10)`** |
+| **Listen MEG `N=58` · 主协议 B** | `B1_BrainModule` | 16.32% | 4.41% | +11.91pp | 18.04% | 41.97% | 42.55% | — | 基线（已超原文 `13.55%`） |
+| **Listen MEG `N=58` · 主协议 B** | **`B4_V1_NoShift`** | **22.45%** | **5.57%** | **+16.88pp** | **19.47%** | **48.89%** | **45.60%** | `11.66% / 341 / 9.52%` | `V250.Cln +6.32pp (58/58, p=3.5e-11)` · `Net +5.13pp` · `SpSW +1.51pp (p=5.6e-06)` |
+| **Read MEG `N=50` · 主协议 B** | `B1_BrainModule` | 33.82% | 4.61% | +29.20pp | 33.21% | 65.83% | 65.57% | `25.54% / 79 / 28.45%` | 视觉 RSVP 基线 |
+| **Read MEG `N=50` · 主协议 B** | **`B4_V1_NoShift`** | **36.12%** | **4.75%** | **+31.36pp** | **35.50%** | **66.41%** | **66.54%** | `25.11% / 94 / 28.32%` (`FV_Mac 13.50%`) | `V250.Cln +2.19pp (45/50, p=2.3e-10)` · `Net +2.05pp` · **`SpSW +2.41pp (p=3.1e-09)`** |
+| **Broderick EEG `N=19` · 主协议 B** | `B1_BrainModule` | 6.45% | 4.68% | +1.77pp | 6.96% | 25.25% | 25.24% | `4.55% / 519 / 5.06%` | 128 导英语头皮 EEG 基线 |
+| **Broderick EEG `N=19` · 主协议 B** | **`B4_V1_NoShift`** | **8.33%** | **5.45%** | **+2.88pp** | **7.94%** | **28.97%** | **27.31%** | **`7.94% / 465 / 6.86%`** (`FV_Net +2.83pp`) | 全指标通杀：`V250.Cln +1.88pp (19/19, p=3.8e-06)` · `Net +1.12pp` · `SpSW +0.98pp` · **`SpSWfv +1.79pp (19/19, p=3.8e-06)`** |
+| Listen MEG `N=58` · 辅助协议 A | `R1_WordOnly` → **`A_V1_NoShift`** | `12.64% → 17.54%` | `4.09% → 5.40%` | `+8.56 → +12.14pp` | `12.69% → 14.00%` | `39.85% → 47.28%` | `39.59% → 42.59%` | `10.00% / 354 / 6.71%` | `V250.Cln +4.91pp (57/58, p=3.7e-11)` · `SpSW +1.36pp (p=4.5e-08)` |
+| Read MEG `N=50` · 辅助协议 A | `R1_WordOnly` → **`A_V1_NoShift`** | `26.89% → 28.31%` | `4.05% → 4.19%` | `+22.84 → +24.12pp` | `28.47% → 29.89%` | `61.91% → 62.58%` | `62.80% → 64.66%` | `21.20→23.46% / 85→82 / 22.50→24.79%` | 全指标通杀：`V250.SpSW +1.58pp` · **`FV.Cln +2.26pp (48/50, p=9.3e-10)`** |
 
 ---
 

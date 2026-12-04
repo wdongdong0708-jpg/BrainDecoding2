@@ -598,11 +598,55 @@ def _build_shifted_dataset_with_preroll(
         return ds, "train_recordings_tail_fallback"
 
 
+def _resolve_ckpt_text_embedding_override(
+    ckpt_obj: Mapping[str, Any],
+    cfg: Mapping[str, Any],
+    explicit_text_embeddings: str | Path | None = None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """从检查点继承匹配的文本嵌入缓存路径与编码配置，避免跨嵌入空间静默错评。"""
+    ckpt_cfg = ckpt_obj.get("config") if isinstance(ckpt_obj.get("config"), Mapping) else {}
+    ckpt_text_cfg = ckpt_obj.get("text_embedding_config")
+    if not isinstance(ckpt_text_cfg, Mapping):
+        ckpt_text_cfg = (
+            ckpt_cfg.get("text_embedding")
+            if isinstance(ckpt_cfg.get("text_embedding"), Mapping)
+            else None
+        )
+    resolved_text_cfg = dict(ckpt_text_cfg) if isinstance(ckpt_text_cfg, Mapping) else None
+
+    if explicit_text_embeddings is not None:
+        return str(project_path(explicit_text_embeddings)), resolved_text_cfg
+
+    ckpt_cache = ckpt_cfg.get("cache") if isinstance(ckpt_cfg.get("cache"), Mapping) else {}
+    raw_path = ckpt_cache.get("text_embeddings")
+    if not raw_path:
+        return None, resolved_text_cfg
+
+    raw_str = str(raw_path).strip()
+    cand = project_path(raw_str)
+    if cand.is_file():
+        return str(cand), resolved_text_cfg
+
+    # 兼容跨机器（如 Colab / Linux 路径迁移到 Windows）的 text/<subdir>/embeddings.npz 相对回落
+    norm_parts = Path(raw_str.replace("\\", "/")).parts
+    if "text" in norm_parts:
+        text_idx = len(norm_parts) - 1 - norm_parts[::-1].index("text")
+        tail = norm_parts[text_idx + 1 :]
+        if tail:
+            default_emb = Path(str((cfg.get("cache") or {}).get("text_embeddings", "")))
+            if default_emb.parent.parent.name == "text":
+                local_cand = default_emb.parent.parent.joinpath(*tail)
+                if local_cand.is_file():
+                    return str(local_cand), resolved_text_cfg
+    return None, resolved_text_cfg
+
+
 def run_dascoli_comparison_evaluation(
     *,
     dataset: str = "pallier2025_full",
     model_specs: Sequence[tuple[str, Path]],
     event_table: str | Path | None = None,
+    text_embeddings: str | Path | None = None,
     protocol_name: str = "comparison",
     split: str = "test",
     seed: int = 0,
@@ -639,6 +683,18 @@ def run_dascoli_comparison_evaluation(
         num_workers=num_workers,
         precision=precision,
     )
+    first_ckpt = load_checkpoint(model_specs[0][1], map_location="cpu")
+    first_sig = _extract_ckpt_preprocess_sig(first_ckpt, cfg["dataset"])
+    cfg = _apply_preprocess_sig(cfg, first_sig)
+    emb_path_override, text_cfg_override = _resolve_ckpt_text_embedding_override(
+        first_ckpt,
+        cfg,
+        explicit_text_embeddings=text_embeddings,
+    )
+    if emb_path_override is not None:
+        cfg["cache"]["text_embeddings"] = emb_path_override
+    if text_cfg_override is not None:
+        cfg["text_embedding"] = text_cfg_override
     if event_table is not None:
         cfg["cache"]["event_table"] = str(project_path(event_table))
     if require_cache:
@@ -668,11 +724,14 @@ def run_dascoli_comparison_evaluation(
     if len(eval_table) == 0:
         raise ValueError(f"事件表 {event_table_path} 在划分 {split!r} 上无可评估事件。")
 
-    first_ckpt = load_checkpoint(model_specs[0][1], map_location="cpu")
-    first_sig = _extract_ckpt_preprocess_sig(first_ckpt, cfg["dataset"])
-    cfg = _apply_preprocess_sig(cfg, first_sig)
-
+    first_emb_sha = str(first_ckpt.get("embedding_sha256") or "").strip()
     base_eval_ds = meg_word_task.build_dataset(cfg, eval_table)
+    ds_emb_sha = str(getattr(base_eval_ds, "embedding_sha256", "") or "").strip()
+    if first_emb_sha and ds_emb_sha and first_emb_sha != ds_emb_sha:
+        raise ValueError(
+            f"评估加载的文本嵌入哈希 ({ds_emb_sha[:12]}) 与首个检查点训练时哈希 "
+            f"({first_emb_sha[:12]}) 不一致，请显式传入匹配的 --text-embeddings。"
+        )
     train_word_col = (
         "normalized_word" if "normalized_word" in train_table.columns else "标准词"
     )
@@ -877,6 +936,12 @@ def run_dascoli_comparison_evaluation(
             raise ValueError(
                 f"检查点 {label} 的 window_seconds={ckpt_sig[0]} 与首个检查点 "
                 f"{first_sig[0]} 不一致，请按协议分开评估。"
+            )
+        ckpt_emb_sha = str(ckpt.get("embedding_sha256") or "").strip()
+        if first_emb_sha and ckpt_emb_sha and ckpt_emb_sha != first_emb_sha:
+            raise ValueError(
+                f"检查点 {label} 的文本嵌入哈希 ({ckpt_emb_sha[:12]}) 与首个检查点 "
+                f"({first_emb_sha[:12]}) 不一致，严禁跨嵌入空间混评。"
             )
         bundle = _get_eval_bundle(ckpt_sig, context_grouping=ckpt_ctx_grouping)
         clean_ds = bundle["clean_ds"]
@@ -1633,6 +1698,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="可选：覆盖事件表路径（协议 B 指向 events_dascoli_80_10_10.csv）。",
     )
+    parser.add_argument(
+        "--text-embeddings",
+        default=None,
+        help="可选：显式覆盖文本嵌入缓存路径（默认自动继承首个检查点训练时绑定的文本嵌入）。",
+    )
     parser.add_argument("--protocol-name", default="comparison")
     parser.add_argument(
         "--model",
@@ -1679,6 +1749,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         dataset=args.dataset,
         model_specs=model_specs,
         event_table=args.event_table,
+        text_embeddings=args.text_embeddings,
         protocol_name=args.protocol_name,
         split=args.split,
         seed=int(args.seed),

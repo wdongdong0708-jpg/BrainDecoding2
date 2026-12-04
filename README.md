@@ -5,7 +5,7 @@
 核心科学主线：
 - **实验主协议（Protocol B）**：`3.0 s` 固定词窗（`0.5 s` 基线校正、`clamp = 5.0`）+ d'Ascoli 确定性句级哈希 `80/10/10` 零泄漏划分，以 `V=250` 词均衡 Macro Top-10 为主指标，联合 `V=50`、`Full-Vocab`、Pre-Roll 错位负对照、`SpSW >= 10 s` 零重叠同词拼接与全被试配对 Wilcoxon 检验（Protocol A `1.0 s` + 章节划分作辅助验证协议）。
 - **实验主方法（`V1_NoShift`）**：第一阶段独立训练并全程冻结单窗卷积基座 **`B1_BrainModule`**（唯一有效非捷径单窗基线；端到端 16 层 Transformer 仅作时间捷径负对照）；第二阶段叠加 1 层纯词内一元门控加性上下文编码器 **`SalienceGatedAdditiveEncoder`**（`V1_NoShift`，纯 Clean SigLIP，严格跨词线性与文本锥轴锁，测试期无错位单次前向 `η_eval = 0.0`），下游 Stage-3 接入冻结 `Qwen3-8B-Base` 单遍左到右束搜索。
-- **双模态 108 被试统一 MEG 数据底座**：全仓复用唯一词窗数据集 `braindecoding/data/word_window_dataset.py`（`WordWindowDataset`），原生支持 `pallier2025_full`（Listen 58 被试）、`pallier2025_read`（Read RSVP 50 被试，`STI101` 硬件对齐）、`libribrain100`、`armeni2022` 及兼容既有 `.pt` 权重的 10 被试 `pallier2025`。
+- **双模态 × 双设备 × 双语种 127 被试统一 MEG/EEG 数据底座**：全仓复用唯一词窗数据集 `braindecoding/data/word_window_dataset.py`（`WordWindowDataset`），原生支持 `pallier2025_full`（Listen 法语 306 导 MEG，58 被试）、`pallier2025_read`（Read 法语视觉 RSVP MEG，50 被试，`STI101` 硬件对齐）、`broderick2018`（Broderick 2018 英语 128 导 BioSemi EEG，19 被试）、`libribrain100`、`armeni2022` 及兼容既有 `.pt` 权重的 10 被试 `pallier2025`。
 
 ---
 
@@ -39,6 +39,7 @@ BrainDecoding/
 | `pallier2025` | Pallier 2025 法语《小王子》10 被试本地 BIDS 派生缓存（严格保持既有 `.pt` 权重零重训加载） | 50 Hz + 单记录 `RobustScaler` + 0.5 s 基线扣除 + `[-5, 5]` 截断 |
 | `pallier2025_full` | 经 `pnpl`/OpenNeuro `ds007523` 拉取的 58 被试 LittlePrinceListen 听觉 MEG（主数据集） | 强制 `standardize=False`，单记录 `RobustScaler`，主协议 `3.0 s + 80/10/10` |
 | `pallier2025_read` | 经 OpenNeuro `ds007524` S3 直通拉取的 50 被试 LittlePrinceRead 视觉 RSVP MEG（主数据集） | 同上，强制 `STI101` 硬件词长触发对齐与 306 通道顺序标准化 |
+| `broderick2018` | Broderick 2018 英语自然听觉 128 导 BioSemi EEG（19 被试，主数据集） | `0.1–40 Hz` + `50 Hz` + 单记录 `RobustScaler`，无乳突重参考，主协议 `3.0 s + 80/10/10` |
 | `libribrain100` | 经 `pnpl` 拉取的 LibriBrain 英语 MEG 数据集（单/多被试动态提取） | 同上，按会话/章节隔离划分单元防泄漏 |
 | `armeni2022` | 经 `pnpl` 拉取的 Armeni 2022 英语 MEG 数据集（3 被试动态提取） | 同上，支持 `sensor_xyz` 坐标投影 |
 
