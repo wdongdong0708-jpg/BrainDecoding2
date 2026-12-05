@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-10-17T17:42:27Z",
-  "updated_at": "2026-12-05T12:16:23Z",
+  "updated_at": "2026-12-05T12:39:04Z",
   "files": {
     ".agents/skills/stage2-context-architecture-experiments/SKILL.md": {
       "role": "index",
@@ -35,9 +35,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "3bc480b8f0eb89e2d2dde82b1f65a21866bf8bdb36ca4bd7dbc22ba96cca60df",
-      "size": 53760,
-      "normalized_sha256": "3bc480b8f0eb89e2d2dde82b1f65a21866bf8bdb36ca4bd7dbc22ba96cca60df"
+      "sha256": "40f57bbc3b3989fcdee8a33cfffb18b2a83b2899579a4d50b4e97a38c0407fe6",
+      "size": 53817,
+      "normalized_sha256": "40f57bbc3b3989fcdee8a33cfffb18b2a83b2899579a4d50b4e97a38c0407fe6"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -227,9 +227,9 @@
     },
     "braindecoding/evaluation/dascoli_comparison_evaluation.py": {
       "role": "index",
-      "sha256": "23f566d832878feaf6a4d9b94a9ce2eb3c9e151db6fa7ccb47818635df963d10",
-      "size": 72769,
-      "normalized_sha256": "23f566d832878feaf6a4d9b94a9ce2eb3c9e151db6fa7ccb47818635df963d10"
+      "sha256": "3fbc6bb07ea4c2cced3772aee2253975b5d296fe5f71d6076bde539d265e9c89",
+      "size": 76934,
+      "normalized_sha256": "3fbc6bb07ea4c2cced3772aee2253975b5d296fe5f71d6076bde539d265e9c89"
     },
     "braindecoding/evaluation/duration_shortcut_diagnostics.py": {
       "role": "index",
@@ -1246,9 +1246,9 @@
     },
     "scripts/colab/train_libribrain.ipynb": {
       "role": "index",
-      "sha256": "72bda0e8059e552a828cec79e253e359dbd947b995ebf19f6111c89caf59d057",
-      "size": 54497,
-      "normalized_sha256": "72bda0e8059e552a828cec79e253e359dbd947b995ebf19f6111c89caf59d057"
+      "sha256": "f5d27a5877a83d41492d0afedb29a8018836e9f5dbcec1679b0d915d910a7ccf",
+      "size": 65716,
+      "normalized_sha256": "f5d27a5877a83d41492d0afedb29a8018836e9f5dbcec1679b0d915d910a7ccf"
     },
     "scripts/colab/train_pallier.ipynb": {
       "role": "index",
