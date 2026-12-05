@@ -3,9 +3,9 @@
 自然连续语流脑磁/脑电（MEG/EEG）词对齐神经解码与局部跨词上下文编码研究代码库。
 
 核心科学主线：
-- **实验主协议（Protocol B）**：`3.0 s` 固定词窗（`0.5 s` 基线校正、`clamp = 5.0`）+ d'Ascoli 确定性句级哈希 `80/10/10` 零泄漏划分，以 `V=250` 词均衡 Macro Top-10 为主指标，联合 `V=50`、`Full-Vocab`、Pre-Roll 错位负对照、`SpSW >= 10 s` 零重叠同词拼接与全被试配对 Wilcoxon 检验（Protocol A `1.0 s` + 章节划分作辅助验证协议）。
+- **实验主协议（Protocol B）**：`3.0 s` 固定词窗（`0.5 s` 基线校正、`clamp = 5.0`）+ d'Ascoli 确定性句级哈希 `80/10/10` 零泄漏划分，以 `V=250` 词均衡 Macro Top-10 为主指标，联合 `V=50`、`Full-Vocab`、Pre-Roll 错位负对照、`SpSW >= 10 s` 零重叠同词拼接与配对 Wilcoxon 检验（多被试按被试配对，单被试超长时 `libribrain100` 按 16 独立采集 session 配对；Protocol A `1.0 s` + 章节划分作辅助验证协议）。
 - **实验主方法（`V1_NoShift`）**：第一阶段独立训练并全程冻结单窗卷积基座 **`B1_BrainModule`**（唯一有效非捷径单窗基线；端到端 16 层 Transformer 仅作时间捷径负对照）；第二阶段叠加 1 层纯词内一元门控加性上下文编码器 **`SalienceGatedAdditiveEncoder`**（`V1_NoShift`，纯 Clean SigLIP，严格跨词线性与文本锥轴锁，测试期无错位单次前向 `η_eval = 0.0`），下游 Stage-3 接入冻结 `Qwen3-8B-Base` 单遍左到右束搜索。
-- **双模态 × 三设备 × 三语种 172 被试统一 MEG/EEG 数据底座**：全仓复用唯一词窗数据集 `braindecoding/data/word_window_dataset.py`（`WordWindowDataset`），原生支持 `pallier2025_full`（Listen 法语 306 导 MEG，58 被试）、`pallier2025_read`（Read 法语视觉 RSVP MEG，50 被试，`STI101` 硬件对齐）、`broderick2018`（Broderick 2018 英语 128 导 BioSemi EEG，19 被试）、`lpphk`（LPPHK OpenNeuro `ds004718` 粤语中文 60 导 Neuroscan EEG，45 被试，`STIM2` 硬件对齐）、`libribrain100`、`armeni2022` 及兼容既有 `.pt` 权重的 10 被试 `pallier2025`。
+- **五数据集 · 双模态 × 三设备 × 三语种 173 被试统一 MEG/EEG 数据底座**：全仓复用唯一词窗数据集 `braindecoding/data/word_window_dataset.py`（`WordWindowDataset`），原生支持五大主数据集——`pallier2025_full`（Listen 法语 306 导 MEG，58 被试）、`pallier2025_read`（Read 法语视觉 RSVP MEG，50 被试，`STI101` 硬件对齐）、`broderick2018`（Broderick 2018 英语 128 导 BioSemi EEG，19 被试）、`lpphk`（LPPHK OpenNeuro `ds004718` 粤语中文 60 导 Neuroscan EEG，45 被试，`STIM2` 硬件对齐）与 `libribrain100`（LibriBrain 英语超长时 306 导 MEG，1 被试 16 sessions / 114 runs，`|V|=18,108` 开放词表压力测试），同时兼容 `armeni2022` 及既有 `.pt` 权重的 10 被试 `pallier2025`。
 
 ---
 
@@ -41,7 +41,7 @@ BrainDecoding/
 | `pallier2025_read` | 经 OpenNeuro `ds007524` S3 直通拉取的 50 被试 LittlePrinceRead 视觉 RSVP MEG（主数据集） | 同上，强制 `STI101` 硬件词长触发对齐与 306 通道顺序标准化 |
 | `broderick2018` | Broderick 2018 英语自然听觉 128 导 BioSemi EEG（19 被试，主数据集） | `0.1–40 Hz` + `50 Hz` + 单记录 `RobustScaler`，无乳突重参考，主协议 `3.0 s + 80/10/10` |
 | `lpphk` | OpenNeuro `ds004718` 粤语中文自然听觉 60 导 Neuroscan 湿电极 EEG（45 名完整被试，主数据集） | 60 导 CAR + `0.1–40 Hz` + FastICA 去眼电 + `50 Hz` + 4 问答分段 `RobustScaler`，`STIM2` 硬件对齐 + `BAAI/bge-m3`，主协议 `3.0 s + 80/10/10` |
-| `libribrain100` | 经 `pnpl` 拉取的 LibriBrain 英语 MEG 数据集（单/多被试动态提取） | 同上，按会话/章节隔离划分单元防泄漏 |
+| `libribrain100` | 经 `pnpl` 拉取的 LibriBrain 英语超长时 306 导 MEG（`sub-0` 16 sessions / 114 runs，`|V|=18,108`，第五主数据集） | 强制 `standardize=False`，单记录 `RobustScaler`，主协议 `3.0 s + 80/10/10`，`--paired-group-by auto` 自动按 16 独立 session 配对 Wilcoxon |
 | `armeni2022` | 经 `pnpl` 拉取的 Armeni 2022 英语 MEG 数据集（3 被试动态提取） | 同上，支持 `sensor_xyz` 坐标投影 |
 
 | 子包 | 代表模块 | 核心职责 |
@@ -83,7 +83,7 @@ python -u -m braindecoding train --config configs/training/pallier2025_full_dasc
 python -u -m braindecoding train --config configs/training/pallier2025_full_protocol_b_salience_additive_noshift.yaml --exp-tag proto_b_dascoli_b4_v1_noshift --word-exp-tag proto_b_dascoli_b1_word --seed 0 --require-cache --resume auto
 
 # 4. 主协议 B 统一对比评估（V=250 + V=50 + Full-Vocab + Pre-Roll + SpSW + 配对 Wilcoxon + test-freq）
-python -u scripts/evaluate_dascoli_comparison.py --dataset pallier2025_full --event-table data/cache/derived/pallier2025_full/events/events_dascoli_80_10_10.csv --model B1_BrainModule=<B1_ckpt> --model B4_V1_NoShift=<B4_ckpt> --split test --seed 0 --vocab-sizes 250,50 --include-full-vocab --shift-seconds=-10,-20,-30,-40 --preroll-seconds 55.0 --min-gap-seconds 10.0
+python -u scripts/evaluate_dascoli_comparison.py --dataset pallier2025_full --event-table data/cache/derived/pallier2025_full/events/events_dascoli_80_10_10.csv --model B1_BrainModule=<B1_ckpt> --model B4_V1_NoShift=<B4_ckpt> --split test --seed 0 --vocab-sizes 250,50 --include-full-vocab --paired-group-by auto --shift-seconds=-10,-20,-30,-40 --preroll-seconds 55.0 --min-gap-seconds 10.0
 
 # 5. Stage 3 序列解码流水线（export -> calibrate -> decode -> evaluate）
 python -m braindecoding decode-sentences --dataset pallier2025 --split test --seed 0,1,2
