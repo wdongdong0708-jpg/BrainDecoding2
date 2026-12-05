@@ -1953,6 +1953,7 @@ def build_parser() -> argparse.ArgumentParser:
             "pallier2025",
             "armeni2022",
             "broderick2018",
+            "lpphk",
         ),
         help="目标 MEG/EEG 数据集名称",
     )

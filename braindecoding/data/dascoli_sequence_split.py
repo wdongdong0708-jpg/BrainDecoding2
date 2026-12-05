@@ -713,7 +713,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dataset",
         default="pallier2025_full",
-        help="数据集名称（默认：pallier2025_full；亦支持 pallier2025_read 与 broderick2018）。",
+        help="数据集名称（默认：pallier2025_full；亦支持 pallier2025_read、broderick2018 与 lpphk）。",
     )
     parser.add_argument(
         "--source-event-table",

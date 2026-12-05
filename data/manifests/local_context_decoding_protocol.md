@@ -4,10 +4,11 @@
 
 - **正式实验主协议（Primary Protocol）**：**Protocol B**（`3.0 s` 固定词窗 + `0.5 s` 基线校正 + `clamp = 5.0` + d'Ascoli 确定性句级哈希 `80/10/10` 零泄漏划分；主指标为训练集 Top-250 词均衡 Macro Top-10 `V=250`，联合 `V=50`、`Full-Vocab`、Pre-Roll 错位对照、`SpSW >= 10 s` 零重叠同词拼接与全被试配对 Wilcoxon 检验）。
 - **辅助验证协议（Auxiliary Validation Protocol）**：**Protocol A**（`1.0 s` 短词窗 + SimpleB2T 章节划分 `run 1-6 / 7 / 8-9`，用于检验短时间窗与跨未见章节分布偏移下的稳健性）。
-- **正式主数据集（双模态 × 双设备 × 双语种 127 名独立受试者）**：
+- **正式主数据集（双模态 × 三设备 × 三语种 172 名独立受试者）**：
   1. **`pallier2025_full`（LittlePrinceListen，OpenNeuro `ds007523`）**：法语连续听觉语音 306 导 MEG，**58 名受试者**（`sub-01..58`，9 runs/人，Protocol B `test = 77,054` 词；Protocol A `test = 190,580` 词）。
   2. **`pallier2025_read`（LittlePrinceRead，OpenNeuro `ds007524`）**：法语视觉 RSVP 阅读 306 导 MEG，**50 名受试者**（`sub-01..50`，9 runs/人，固定句内节拍 ~267 ms SOA、无听觉词长捷径；经 `STI101` 硬件词长触发对齐，Protocol B `test = 60,766` 词；Protocol A `test = 145,349` 词）。
   3. **`broderick2018`（Broderick 2018 Natural Speech，Dryad）**：英语连续听觉语音 128 导 BioSemi EEG，**19 名受试者**（`sub-01..19`，20 runs/人，Protocol B `test = 23,309` 词，`FV |V| = 1,356`）。
+  4. **`lpphk`（LPPHK Cantonese Natural Speech，OpenNeuro `ds004718`）**：粤语中文连续听觉语音 60 导 Neuroscan 湿电极 EEG，**45 名物理完整受试者**（51 原始受试者经 `.set/.fdt` 字节完整性校验剔除 6 名截断文件受试者；4 问答分段 runs/人，`STIM2` 硬件句触发对齐，Protocol B `test = 17,819` 词，`FV |V| = 873`）。
 - **正式实验主方法（Primary Method）**：**`V1_NoShift`（`B4_V1_NoShift`）**——第一阶段独立训练并全程冻结单窗卷积基座 **`B1_BrainModule`**（唯一有效非捷径单窗基线；原论文端到端 16 层 Transformer 已被证实存在显著隐式时间捷径，仅作负对照）；第二阶段在其冻结表征上叠加 1 层纯词内一元显著性门控加性上下文编码器 **`SalienceGatedAdditiveEncoder`**（`16×32`、`±24` 句内相对位置 Softmax、`residual_max_norm = 0.65`，严格保持跨词线性聚合与文本锥轴锁），采用纯 Clean SigLIP 训练（`siamese_debiased.enabled = false` / `--no-siamese-debiased`）与无错位单次前向推理（$\eta_{\text{eval}} = 0.0$）。
 
 ---
@@ -16,8 +17,8 @@
 
 | 代码工程阶段 / 标识符 | 协议状态 | 论文标准术语 | 对应配置文件 / 说明 |
 | :--- | :--- | :--- | :--- |
-| **Protocol B · Stage 1 (`B1_BrainModule`)** | **`[ACTIVE Primary Baseline]`** | **单窗卷积基线（`B1_BrainModule`, `3.0 s`）** | Listen MEG: `configs/training/pallier2025_full_dascoli_word_encoder.yaml`<br>Read MEG: `configs/training/pallier2025_read_dascoli_word_encoder.yaml`<br>Broderick EEG: `configs/training/broderick2018_dascoli_word_encoder.yaml`；第二阶段全程冻结作底 |
-| **Protocol B · Stage 2 (`B4_V1_NoShift`)** | **`[ACTIVE Primary Method]`** | **轻量一元加性跨词编码器（`V1_NoShift`）** | Listen MEG: `configs/training/pallier2025_full_protocol_b_salience_additive_noshift.yaml`<br>Read MEG: `configs/training/pallier2025_read_protocol_b_salience_additive_noshift.yaml`<br>Broderick EEG: `configs/training/broderick2018_protocol_b_salience_additive_noshift.yaml`（等价于 `--no-siamese-debiased`） |
+| **Protocol B · Stage 1 (`B1_BrainModule`)** | **`[ACTIVE Primary Baseline]`** | **单窗卷积基线（`B1_BrainModule`, `3.0 s`）** | Listen MEG: `configs/training/pallier2025_full_dascoli_word_encoder.yaml`<br>Read MEG: `configs/training/pallier2025_read_dascoli_word_encoder.yaml`<br>Broderick EEG: `configs/training/broderick2018_dascoli_word_encoder.yaml`<br>LPPHK EEG: `configs/training/lpphk_dascoli_word_encoder.yaml`；第二阶段全程冻结作底 |
+| **Protocol B · Stage 2 (`B4_V1_NoShift`)** | **`[ACTIVE Primary Method]`** | **轻量一元加性跨词编码器（`V1_NoShift`）** | Listen MEG: `configs/training/pallier2025_full_protocol_b_salience_additive_noshift.yaml`<br>Read MEG: `configs/training/pallier2025_read_protocol_b_salience_additive_noshift.yaml`<br>Broderick EEG: `configs/training/broderick2018_protocol_b_salience_additive_noshift.yaml`<br>LPPHK EEG: `configs/training/lpphk_protocol_b_salience_additive_noshift.yaml`（等价于 `--no-siamese-debiased`） |
 | Protocol A · Stage 1 (`R1_WordOnly`) | `[ACTIVE Auxiliary Baseline]` | 辅助短窗单窗基线（`1.0 s`, 章节划分） | Listen: `configs/training/pallier2025_full_word_encoder.yaml`<br>Read: `configs/training/pallier2025_read_word_encoder.yaml` |
 | Protocol A · Stage 2 (`A_V1_NoShift`) | `[ACTIVE Auxiliary Method]` | 辅助短窗跨章节验证（`1.0 s`, `V1_NoShift`） | Listen: `configs/training/siamese_debiased/pallier2025_full_salience_additive_context.yaml --no-siamese-debiased`<br>Read: `configs/training/siamese_debiased/pallier2025_read_salience_additive_context.yaml --no-siamese-debiased` |
 | Protocol B · `B2` 端到端 16 层 Transformer | `[ACTIVE Shortcut Diagnostic]` | 含时间捷径对照（d'Ascoli 原版 Transformer） | `configs/training/pallier2025_full_dascoli_context_transformer.yaml --from-scratch`；仅用于暴露隐式时间捷径，不作主对比基线 |
@@ -32,16 +33,19 @@
 ## 2. 正式主协议（Protocol B）与主方法（`V1_NoShift`）技术契约
 
 ### 2.1 数据预处理、硬件对齐与防泄漏划分
-- **脑磁/脑电信号统一预处理**：Elekta 306 路 MEG（$1{,}000\text{ Hz}$）与 BioSemi 128 路 EEG（`broderick2018` 原始 $128\text{ Hz}$ `.mat`，不启用乳突重参考，经 MNE 标准 `biosemi128` 球面投影至 $[0,1]^2$）统一执行 `0.1–40 Hz` 带通滤波 → `50 Hz` 重采样 → 按单条录音逐通道 `RobustScaler`（MEG 强制 `pnpl standardize=False`）；在线切窗截取固定时长 $T_{\text{win}} = 3.0\text{ s}$（$S = 150$ 采样点，`window_start_offset_seconds = 0.0`），扣除窗内前 `0.5 s`（25 点）基线均值并截断至 $[-5, 5]$。
+- **脑磁/脑电信号统一预处理**：Elekta 306 路 MEG（$1{,}000\text{ Hz}$）、BioSemi 128 路 EEG（`broderick2018` 原始 $128\text{ Hz}$ `.mat`，不启用乳突重参考，经 MNE 标准 `biosemi128` 球面投影至 $[0,1]^2$）与 Neuroscan 60 路湿电极 EEG（`lpphk` 原始 $1{,}000\text{ Hz}$ `.set/.fdt` → 60 导 CAR → $100\text{ Hz}$ → `0.1–40 Hz` 零相移 FIR → `1–40 Hz` 拟合 20 成分 FastICA 去除 `VEO/HEO` 眼电 [上限 6 ICs] → $50\text{ Hz}$，按 MNE 10-05 蒙太奇投影且 `F11/F12/FT11/FT12 → F9/F10/FT9/FT10`）统一执行 `0.1–40 Hz` 带通滤波 → `50 Hz` 重采样 → 按单条录音逐通道 `RobustScaler`（MEG 强制 `pnpl standardize=False`）；在线切窗截取固定时长 $T_{\text{win}} = 3.0\text{ s}$（$S = 150$ 采样点，`window_start_offset_seconds = 0.0`），扣除窗内前 `0.5 s`（25 点）基线均值并截断至 $[-5, 5]$。
 - **视觉阅读（`pallier2025_read` / `ds007524`）专项硬件对齐契约**：
   - OpenNeuro `ds007524` 官方 `events.tsv` 的 `onset` 为固定 `300 ms` 步长静态模板，与真实 RSVP 节拍（~267 ms）及 `raw.first_samp` 存在数十秒累积漂移；适配器（`braindecoding/data/pnpl_dataset_adapter.py`）强制读取原始 FIF 通道 **`STI101`** 硬件触发码（清理 `>2048` 偏移后等于展示词原始字符长度），按 `SequenceMatcher` 精确匹配词长恢复真实触发时刻（全录音命中率须 `>= 90%`，未命中词按论文 `MissedWord` 标记不可训练；实测 50 被试 450 条录音总体可训练率 **`97.26%`**）。
   - `sub-47..sub-50`（36 条录音）的 306 路 MEG 通道集合与 `sub-01..46` 完全一致但为编号升序排列，训练前统一按 `sub-01` 标准 Vectorview 306 通道顺序对齐。
-- **防泄漏 `80/10/10` 句级哈希划分（Protocol B）**：经 `scripts/derive_dascoli_split.py` 对齐句边界（Listen 58 被试与 Read 50 被试经官方 `extra_info.tsv` 对齐均达 `unaligned_fallback = 0`；Broderick 19 被试剥离超长句 `-cNN` 分块后缀并跨 19 被试合并同句），按句文本连通分量执行确定性 SHA-256 哈希划分为 `~80% train / ~10% val / ~10% test`，保证跨划分重复句文本泄漏 `train∩val = 0, train∩test = 0, val∩test = 0`。
-- **目标词向量 $e_w$**：冻结 `t5-large` 第 12 层（`layer_fraction = 0.5`）子词均值池化并 $\ell_2$ 归一化（$d = 1{,}024$）。
+- **粤语中文 EEG（`lpphk` / `ds004718`）专项硬件对齐与完整性校验契约**：
+  - 物化阶段（`braindecoding/data/lpphk_dataset.py`）先验 `.set` 头部声明字节数与 `.fdt` 实测字节数，自动拦截并记录 6 名上游截断文件受试者（`sub-HK019/023/030/042/044/045`），保留 **45/51 名物理完整受试者**（`180` 条录音）；
+  - 通过 `STIM2` 硬件触发精确对齐 535 句真实起始时刻（`44/45` 名受试者达 `535/535` 全匹配，`sub-HK005` 匹配 `531/535` 并将缺失 4 句保留为文本行且标 `是否可训练 = False` 以维持材料指纹一致），按 4 处自然问答休息切分为 `run-01..run-04`（保留前置 `15 s` / `8 s` 裕量确保全员通过 `Pre-Roll -40 s / preroll = 55 s` 零回退），并自动修复官方 `lppHK_timing_word_information.xlsx` 中 `31.4%` 句内时间戳倒退、Excel 自动填充句号错乱与代理对转义字符。
+- **防泄漏 `80/10/10` 句级哈希划分（Protocol B）**：经 `scripts/derive_dascoli_split.py` 对齐句边界（Listen 58 被试与 Read 50 被试经官方 `extra_info.tsv` 对齐均达 `unaligned_fallback = 0`；Broderick 19 被试剥离超长句 `-cNN` 分块后缀并跨 19 被试合并同句；LPPHK 45 被试合并为 `532` 个句级连通分量：`train 426 / val 57 / test 49`，`trainable_events = 160,494 / 22,950 / 17,819`），按句文本连通分量执行确定性 SHA-256 哈希划分为 `~80% train / ~10% val / ~10% test`，保证跨划分重复句文本泄漏 `train∩val = 0, train∩test = 0, val∩test = 0`。
+- **目标词向量 $e_w$**：法语与英语数据集（`pallier2025_full` / `pallier2025_read` / `broderick2018`）使用冻结 `t5-large` 第 12 层（`layer_fraction = 0.5`）子词均值池化并 $\ell_2$ 归一化（$d = 1{,}024$）；粤语中文数据集（`lpphk`）因 `t5-large` 缺乏中文词表覆盖，使用冻结多语种 `BAAI/bge-m3`（`CLS` + $\ell_2$ 归一化，$d = 1{,}024$，`1,004` 个规范词）。
 
-### 2.2 Stage 1 基线与 Stage 2 主方法超参（双模态严格零调参统一）
+### 2.2 Stage 1 基线与 Stage 2 主方法超参（跨模态 × 跨设备 × 跨语种严格零调参统一）
 - **Stage 1 基线（`B1_BrainModule`）**：
-  - `306 → 270` 空间通道合并 + 5 层残差膨胀卷积（`hidden=160, kernel_size=3, dilation_period=5, batch_norm=true, subject_layers=true`）+ 时间注意力池化；`SigLIP` 对比损失；`AdamW`（`lr = 1e-4, weight_decay = 0.0, batch_size = 128, fp32/TF32, epochs = 50, patience = 10, early_stop_metric = vocab250`）；批采样按录音级上下文 `runtime_context_uid` 分组。
+  - `306 / 128 / 60 → 270` 空间通道合并 + 5 层残差膨胀卷积（`hidden=160, kernel_size=3, dilation_period=5, batch_norm=true, subject_layers=true`）+ 时间注意力池化；`SigLIP` 对比损失；`AdamW`（`lr = 1e-4, weight_decay = 0.0, batch_size = 128, fp32/TF32, epochs = 50, patience = 10, early_stop_metric = vocab250`）；批采样按录音级上下文 `runtime_context_uid` 分组。
 - **Stage 2 主方法（`B4_V1_NoShift`）**：
   - 加载同种子 `B1_BrainModule` `best.ckpt` 并**全程冻结 CNN**（`freeze_brain_encoder_epochs = 30`）；
   - 上层为 1 层纯词内一元门控加性跨词编码器 **`SalienceGatedAdditiveEncoder`**（`heads = 16, head_dimension = 32, max_relative_distance = 24, residual_max_norm = 0.65, attention_dropout = 0.1`），跨词聚合严格线性并保留末段文本锥轴锁；
@@ -55,7 +59,7 @@
 
 ---
 
-## 3. 权威测试集基准锚点（`seed = 0`，双模态 × 双设备 × 双语种 127 被试）
+## 3. 权威测试集基准锚点（`seed = 0`，双模态 × 三设备 × 三语种 172 被试）
 
 ### 3.1 主协议 Protocol B（`3.0 s` + d'Ascoli `80/10/10`）
 
@@ -101,6 +105,19 @@
   - **`FV.Cln +3.39 ± 0.21pp` (`19/19 > 0, p = 3.81e-06`)** | **`FV.Net +1.43 ± 0.22pp` (`19/19 > 0, p = 3.81e-06`, 翻倍 `+103%`)** | **`SpSWfv +1.79 ± 0.21pp` (`19/19 > 0, p = 3.81e-06`)** | **`FV.MedR -54.3 ± 5.9` (`p = 1.31e-04`)**
 - **独立 `Test-Freq V=250` 审计（overlap = `56.0%`）**：`B1` `Cln 5.72% / Sh 4.19% / Net +1.54pp / SpSW 6.77%` → **`B4_V1_NoShift` `Cln 7.30% / Sh 4.83% / Net +2.47pp / SpSW 7.32%`**。
 
+#### (d) LPPHK（`lpphk`，45 被试 60 导粤语中文 Neuroscan EEG，`test = 17,819` 词，零调参跨设备×跨语种迁移）
+- 导出锚点：`data/results/exports/protocol_b_lpphk_n45_comparison.json`
+
+| 模型 | 选中 Epoch | `V250_Cln10` | `V250_Sh10` | `V250_Net10` | `V250_SpSW10` | `V250_dS1` | `V50_Cln10` | `V50_Sh10` | `V50_Net10` | `V50_SpSW10` | `V50_dS1` | `FV_Mic / Mac / MedR / Net / SpSWfv` (`\|V\|=873`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **`B1_BrainModule`（基线）** | ep 13 | 5.84% | 4.33% | +1.51pp | 5.65% | +0.00pp | 25.33% | 21.27% | +4.06pp | 23.44% | +0.00pp | `2.61% / 2.28% / 371.0 / +0.55pp / 2.76%` |
+| **`B4_V1_NoShift`（主方法）** | ep 8 | **6.32%** | **4.88%** | **+1.44pp** | **6.23%** | **+0.48pp** | **25.87%** | **21.85%** | **+4.02pp** | **24.35%** | **+0.53pp** | **`3.28% / 2.74% / 369.0 / +0.83pp / 3.49%`** |
+
+- **45 被试配对 Wilcoxon（`B4_V1_NoShift vs B1_BrainModule`）**：
+  - 全词表与零重叠显著提升：**`FV.Cln +0.68 ± 0.12pp` (`33/45 > 0, p = 1.09e-05`)** | **`FV.Net +0.28 ± 0.13pp` (`31/45 > 0, p = 4.05e-02`, 相对 `+51%`)** | **`SpSWfv +0.73 ± 0.19pp` (`30/45 > 0, p = 1.31e-03`, 留存 `108%`)** | **`V50.SpSW +0.91 ± 0.56pp` (`29/45 > 0, p = 4.02e-02`)**
+  - 闭集 `V=250` 边缘正向且零重叠全留存：`V250.Cln +0.48 ± 0.25pp` (`27/45 > 0, p = 7.07e-02`) | `V250.SpSW +0.56 ± 0.25pp` (`26/45 > 0, p = 7.25e-02`, 表格 `+0.58pp`, 留存 `117%`) | `V250.Net -0.07 ± 0.28pp` (`23/45 > 0, p = 0.89`) | `V50.Cln +0.53 ± 0.58pp` (`25/45 > 0, p = 0.28`) | `FV.MedR -3.8 ± 3.3` (`p = 0.37`)
+- **独立 `Test-Freq V=250` 审计（`actual_size = 220`, overlap = `53.2%`）**：`B1` `Cln 5.92% / Sh 4.87% / Net +1.04pp / SpSW 6.49%` → **`B4_V1_NoShift` `Cln 6.12% / Sh 4.98% / Net +1.14pp / SpSW 7.30%`**（`SpSW +0.81pp`）。
+
 ---
 
 ### 3.2 辅助验证协议 Protocol A（`1.0 s` + SimpleB2T 章节划分 `run 1-6 / 7 / 8-9`）
@@ -118,7 +135,7 @@
 
 ---
 
-### 3.3 跨模态 × 跨设备 × 跨语种无捷径核心结论汇总（127 被试）
+### 3.3 跨模态 × 跨设备 × 跨语种无捷径核心结论汇总（172 被试）
 
 | 模态 / 设备 / 语种 / 数据集 | 协议 | `ΔV250_Cln` | `ΔV250_Sh`（捷径抬升） | `ΔV250_Net` | `ΔV250_SpSW`（零重叠真语义） | `SpSW / Cln` 留存比 |
 |---|---|---:|---:|---:|---:|---:|
@@ -127,10 +144,12 @@
 | **Read RSVP · 306 导 MEG · 法语（`N=50`）** | **主协议 B (`3.0 s`)** | **`+2.19pp`** (`45/50, p=2.3e-10`) | **`+0.14pp` (≈0)** | **`+2.05pp`** | **`+2.41pp`** (`40/50, p=3.1e-09`) | **110%** |
 | **Read RSVP · 306 导 MEG · 法语（`N=50`）** | 辅助协议 A (`1.0 s`) | **`+1.41pp`** (`42/50, p=5.8e-08`) | **`+0.14pp` (≈0)** | **`+1.23pp`** | **`+1.58pp`** (`43/50, p=1.5e-08`) | **112%** |
 | **Listen · 128 导 EEG · 英语（`N=19`）** | **主协议 B (`3.0 s`)** | **`+1.88pp`** (`19/19, p=3.8e-06`) | `+0.77pp` | **`+1.12pp`** (`p=7.9e-04`) | **`+0.98pp`** (`16/19, p=7.9e-04`) | **52%** |
+| **Listen · 60 导 EEG · 粤语中文（`N=45`）** | **主协议 B (`3.0 s`)** | `+0.48pp` (`27/45, p=7.1e-02`; **`FV +0.68pp, p=1.1e-05`**) | `+0.55pp` | `-0.07pp` (**`FV.Net +0.28pp, p=4.1e-02`**) | `+0.56pp` (`26/45, p=7.2e-02`; **`SpSWfv +0.73pp, p=1.3e-03`**) | **117%** (`FV 108%`) |
 
 > **科学结论**：
 > 1. **跨模态无捷径铁证（视觉 RSVP `N=50`）**：在无句内时长捷径、无声学协同发音的视觉固定节拍 RSVP 上，`V1_NoShift` 的错位捷径几乎归零（`ΔSh = +0.14pp`），同时零重叠 `SpSW` 不仅 100% 留存且超越 Clean（`+2.41pp` / `+1.58pp`），直接证明该轻量一元加性跨词编码器捕获的是**模态无关的真实跨词语义上下文整合**；
-> 2. **跨设备 × 跨语种零调参泛化（128 导英语头皮 EEG `N=19`）**：零超参迁移至低信噪比头皮 EEG 与英语语料（Broderick 2018），`V1_NoShift` 在全部 19 名受试者（`19/19`）上实现闭集与全词表全指标显著提升（`V250.Net +63%`、`FV.Net` 翻倍 `+103%`、`SpSWfv +1.79pp, 19/19, p=3.81e-06`、`FV.MedR -54.3`），证明该方法在非侵入式头皮 EEG 上同样成立。
+> 2. **跨设备 × 跨语种零调参泛化（128 导英语头皮 EEG `N=19`）**：零超参迁移至低信噪比头皮 EEG 与英语语料（Broderick 2018），`V1_NoShift` 在全部 19 名受试者（`19/19`）上实现闭集与全词表全指标显著提升（`V250.Net +63%`、`FV.Net` 翻倍 `+103%`、`SpSWfv +1.79pp, 19/19, p=3.81e-06`、`FV.MedR -54.3`），证明该方法在非侵入式头皮 EEG 上同样成立；
+> 3. **低密度 60 导 EEG × 汉语声调语系稳健泛化（粤语中文 Neuroscan EEG `N=45`）**：零调参扩展至 60 导低密度湿电极 EEG 与汉语语系（LPPHK `N=45`），`V1_NoShift` 在全词表（`FV.Cln +0.68pp, p=1.09e-05`、`FV.Net +51%, p=4.05e-02`、`SpSWfv +0.73pp, p=1.31e-03`）与 `V50.SpSW (+0.91pp, p=4.02e-02)` 上实现显著零重叠语义增益，且 `SpSW / Cln` 留存比超 100%（`108%–117%`），验证了保留 `0.1–40 Hz` 慢波与精确硬件触发下跨三语种、三设备（306 MEG / 128 EEG / 60 EEG）的统一有效性。
 
 ---
 
@@ -141,6 +160,7 @@
 python -u scripts/derive_dascoli_split.py --dataset pallier2025_full --download-extra-info --update-source-events
 python -u scripts/derive_dascoli_split.py --dataset pallier2025_read --download-extra-info --update-source-events
 python -u scripts/derive_dascoli_split.py --dataset broderick2018
+python -u scripts/derive_dascoli_split.py --dataset lpphk
 
 # 2. 训练 Stage-1 主基线 (B1_BrainModule) 与 Stage-2 主方法 (B4_V1_NoShift)
 python -u -m braindecoding train --config configs/training/pallier2025_full_dascoli_word_encoder.yaml \
@@ -157,6 +177,11 @@ python -u -m braindecoding train --config configs/training/broderick2018_dascoli
   --exp-tag proto_b_broderick_b1_word --seed 0 --require-cache --resume auto
 python -u -m braindecoding train --config configs/training/broderick2018_protocol_b_salience_additive_noshift.yaml \
   --exp-tag proto_b_broderick_b4_v1_noshift --word-exp-tag proto_b_broderick_b1_word --seed 0 --require-cache --resume auto
+
+python -u -m braindecoding train --config configs/training/lpphk_dascoli_word_encoder.yaml \
+  --exp-tag proto_b_lpphk_b1_word --seed 0 --require-cache --resume auto
+python -u -m braindecoding train --config configs/training/lpphk_protocol_b_salience_additive_noshift.yaml \
+  --exp-tag proto_b_lpphk_b4_v1_noshift --word-exp-tag proto_b_lpphk_b1_word --seed 0 --require-cache --resume auto
 
 # 3. 主协议统一对比评估 (V=250 + V=50 + Full-Vocab + Pre-Roll + SpSW + Wilcoxon + test-freq)
 python -u scripts/evaluate_dascoli_comparison.py \

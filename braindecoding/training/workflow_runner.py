@@ -103,6 +103,7 @@ DATASETS: tuple[str, ...] = (
     "libribrain100",
     "armeni2022",
     "broderick2018",
+    "lpphk",
 )
 from braindecoding.training.training_runtime import (
     capture_random_state,
@@ -137,6 +138,7 @@ _FALLBACK_SUBJECTS: dict[str, tuple[str, ...]] = {
     "libribrain100": ("sub-0",),
     "armeni2022": ("sub-001", "sub-002", "sub-003"),
     "broderick2018": tuple(f"sub-{idx:02d}" for idx in range(1, 20)),
+    "lpphk": tuple(f"sub-HK{idx:03d}" for idx in range(1, 53) if idx != 31),
 }
 
 WORKFLOW_STAGES: tuple[str, ...] = (
@@ -189,6 +191,8 @@ DEFAULT_STAGE_CONFIGS: dict[tuple[str, str], str] = {
     ("libribrain100", "prefix_revision"): "configs/training/libribrain100_prefix_revision.yaml",
     ("broderick2018", "word"): "configs/training/broderick2018_dascoli_word_encoder.yaml",
     ("broderick2018", "context"): "configs/training/broderick2018_protocol_b_salience_additive_noshift.yaml",
+    ("lpphk", "word"): "configs/training/lpphk_dascoli_word_encoder.yaml",
+    ("lpphk", "context"): "configs/training/lpphk_protocol_b_salience_additive_noshift.yaml",
 }
 
 _PNPL_DEFAULT_RAW_SUBDIRS: dict[str, str] = {
@@ -243,12 +247,18 @@ def _normalize_subject_token(token: str, canonical: tuple[str, ...]) -> str:
     formatted = format_subject_id(text)
     if formatted in canonical:
         return formatted
-    digits = text.lower().removeprefix("sub").lstrip("-_")
+    lower_map = {item.lower(): item for item in canonical}
+    if text.lower() in lower_map:
+        return lower_map[text.lower()]
+    if formatted.lower() in lower_map:
+        return lower_map[formatted.lower()]
+    digits = text.lower().removeprefix("sub").lstrip("-_").removeprefix("hk")
     if digits.isdigit():
         for width in (1, 2, 3):
-            candidate = f"sub-{int(digits):0{width}d}"
-            if candidate in canonical:
-                return candidate
+            for prefix in ("sub-", "sub-HK"):
+                candidate = f"{prefix}{int(digits):0{width}d}"
+                if candidate in canonical:
+                    return candidate
     raise ValueError(
         f"未知受试者标识 {token!r}，合法范围：{canonical[0]}..{canonical[-1]}"
     )
@@ -1851,6 +1861,80 @@ def run_cache_workflow(
                     subjects=list(selected_subjects),
                     force=force,
                 )
+        elif ds_name == "lpphk":
+            base_event_path = event_path.parent / "events.csv"
+            base_existing_subjects: set[str] = set()
+            if base_event_path.is_file():
+                try:
+                    base_existing_subjects = set(
+                        extract_ordered_subjects(
+                            pd.read_csv(base_event_path, usecols=["受试者"], keep_default_na=False)
+                        )
+                    )
+                except Exception:
+                    base_existing_subjects = set()
+            explicit_lpphk_filter = (
+                (subject is not None and str(subject).strip().lower() != "all")
+                or num_subjects is not None
+                or (
+                    subjects is not None
+                    and not (
+                        isinstance(subjects, str)
+                        and subjects.strip().lower() == "all"
+                    )
+                )
+            )
+            missing_lpphk_subjects = (
+                bool(set(selected_subjects) - base_existing_subjects)
+                if explicit_lpphk_filter
+                else not base_event_path.is_file()
+            )
+            if force or not base_event_path.is_file() or missing_lpphk_subjects:
+                from braindecoding.data.lpphk_dataset import (
+                    materialize_lpphk_dataset,
+                )
+
+                raw_candidate = (
+                    project_path(pnpl_root)
+                    if pnpl_root is not None
+                    else (
+                        project_path(cfg["dataset"]["root"])
+                        if (cfg.get("dataset") or {}).get("root")
+                        else data_root() / "LPPHK_ds004718"
+                    )
+                )
+                pnpl_materialization = materialize_lpphk_dataset(
+                    raw_candidate,
+                    event_path.parents[1],
+                    dataset_config=cfg.get("dataset"),
+                    text_embedding_config=cfg.get("text_embedding"),
+                    subjects=list(selected_subjects) if explicit_lpphk_filter else None,
+                    download=bool(download),
+                    cleanup_raw=bool(cleanup_raw),
+                    force=bool(force),
+                    mne_n_jobs=int(mne_n_jobs),
+                    show_progress=bool(show_progress),
+                )
+            discovered_after = canonical_subjects_for_dataset(
+                ds_name, event_table_path=base_event_path
+            )
+            cfg, subset_spec = build_workflow_config(
+                ds_name,
+                stage=None if config_path is not None else "word",
+                seed=0,
+                subject=subject,
+                num_subjects=num_subjects,
+                subjects=subjects,
+                mode="cache",
+                config_path=config_path if len(datasets) == 1 else None,
+            )
+            selected_subjects = [
+                s for s in subset_spec["subjects"] if s in set(discovered_after)
+            ] or list(discovered_after)
+            cfg["dataset"]["subjects"] = list(selected_subjects)
+            if not event_path.is_file() and base_event_path.is_file():
+                event_path = base_event_path
+                cfg["cache"]["event_table"] = str(base_event_path)
         elif (
             force
             or not event_path.is_file()

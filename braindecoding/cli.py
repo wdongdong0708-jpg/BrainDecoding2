@@ -33,6 +33,7 @@ MEG_DATASET_CHOICES: tuple[str, ...] = (
     "libribrain100",
     "armeni2022",
     "broderick2018",
+    "lpphk",
 )
 DEFAULT_DATASET: str = "pallier2025"
 
@@ -144,6 +145,8 @@ def _task_modules(dataset: str):
         "pallier2025_read",
         "libribrain100",
         "armeni2022",
+        "broderick2018",
+        "lpphk",
     }:
         return meg_word_task, None
     raise ValueError(f"当前 CLI 不支持数据集：{dataset}")

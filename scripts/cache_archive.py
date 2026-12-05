@@ -34,6 +34,9 @@ MODALITY_TO_DATASET = {
     "broderick": "broderick2018",
     "broderick2018": "broderick2018",
     "eeg_en": "broderick2018",
+    "lpphk": "lpphk",
+    "ds004718": "lpphk",
+    "eeg_zh": "lpphk",
     "all": "all",
 }
 
@@ -60,6 +63,8 @@ def resolve_archive_path(
     clean_mod = str(modality or "meg").strip().lower()
     if clean_mod in {"broderick", "broderick2018", "eeg_en"}:
         return (base_dir / "features_broderick2018.tar").resolve()
+    if clean_mod in {"lpphk", "ds004718", "eeg_zh"}:
+        return (base_dir / "features_lpphk.tar").resolve()
     return (base_dir / f"features_{clean_mod}.tar").resolve()
 
 

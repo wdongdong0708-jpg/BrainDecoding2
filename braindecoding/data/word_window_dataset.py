@@ -26,6 +26,7 @@ from torch.utils.data import Dataset
 from braindecoding.data.event_table import CORE_EVENT_COLUMNS
 from braindecoding.data.sensor_coordinates import (
     biosemi128_channel_positions,
+    lpphk_neuroscan60_channel_positions,
     vectorview_channel_positions,
 )
 import braindecoding.data.text_embeddings as text_data
@@ -257,7 +258,7 @@ def resolve_run_signal_paths(
     dataset_id: str = "",
 ) -> tuple[Path, Path]:
     """在事件表不含 ``信号相对路径`` 列时，按数据集或磁盘命中的方式解析 ``(subject, run)`` 信号路径。"""
-    if str(dataset_id).strip().lower() == "broderick2018":
+    if str(dataset_id).strip().lower() in {"broderick2018", "lpphk"}:
         return broderick_eeg_signal_paths(cache_dir, subject, run)
     pallier_sig, pallier_meta = pallier_legacy_signal_paths(cache_dir, subject, run)
     if pallier_sig.is_file():
@@ -434,6 +435,11 @@ def resolve_meg_channel_positions(
 
     try:
         return biosemi128_channel_positions(names)
+    except (ImportError, KeyError):
+        pass
+
+    try:
+        return lpphk_neuroscan60_channel_positions(names)
     except (ImportError, KeyError):
         pass
 
