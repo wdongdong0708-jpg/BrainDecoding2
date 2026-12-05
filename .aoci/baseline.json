@@ -1,13 +1,13 @@
 {
   "version": 1,
   "created_at": "2026-10-17T17:42:27Z",
-  "updated_at": "2026-12-04T14:12:43Z",
+  "updated_at": "2026-12-05T12:16:23Z",
   "files": {
     ".agents/skills/stage2-context-architecture-experiments/SKILL.md": {
       "role": "index",
-      "sha256": "bfaeab7a8b9969726318f82e4d6ff81101d7c5e0c7854c063304fd132a8f915e",
-      "size": 16029,
-      "normalized_sha256": "bfaeab7a8b9969726318f82e4d6ff81101d7c5e0c7854c063304fd132a8f915e"
+      "sha256": "eccd0dd271563f58756d2817a83718c6de41b420481fc2d712cc8c439a2c90b9",
+      "size": 17148,
+      "normalized_sha256": "eccd0dd271563f58756d2817a83718c6de41b420481fc2d712cc8c439a2c90b9"
     },
     ".gitattributes": {
       "role": "index",
@@ -23,21 +23,21 @@
     },
     "AGENTS.md": {
       "role": "index",
-      "sha256": "33c0e4f865b1a88e1d555c9ac7fac4e7d71b81014bcc513406501375fa9a08f2",
-      "size": 19497,
-      "normalized_sha256": "33c0e4f865b1a88e1d555c9ac7fac4e7d71b81014bcc513406501375fa9a08f2"
+      "sha256": "663583a7b9df1ec157329cb4b295fc8f5fd3849a3dd8977dd50dbed1ce9d0132",
+      "size": 19596,
+      "normalized_sha256": "663583a7b9df1ec157329cb4b295fc8f5fd3849a3dd8977dd50dbed1ce9d0132"
     },
     "README.md": {
       "role": "index",
-      "sha256": "cbf56ee7cee4c873e04db53b703f970a3b791b3ee09f5a7899b30cbe597fb39b",
-      "size": 9274,
-      "normalized_sha256": "cbf56ee7cee4c873e04db53b703f970a3b791b3ee09f5a7899b30cbe597fb39b"
+      "sha256": "55667ebc8b7bdd8edebfe2ebdc1ba112caccdd5ff76884e3a0fa6c52f4c1f6a2",
+      "size": 9778,
+      "normalized_sha256": "55667ebc8b7bdd8edebfe2ebdc1ba112caccdd5ff76884e3a0fa6c52f4c1f6a2"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "07863fef38edfef2b7efdc5b22c72200d35c061bd9ad17018ae0451d4f07efd4",
-      "size": 52670,
-      "normalized_sha256": "07863fef38edfef2b7efdc5b22c72200d35c061bd9ad17018ae0451d4f07efd4"
+      "sha256": "3bc480b8f0eb89e2d2dde82b1f65a21866bf8bdb36ca4bd7dbc22ba96cca60df",
+      "size": 53760,
+      "normalized_sha256": "3bc480b8f0eb89e2d2dde82b1f65a21866bf8bdb36ca4bd7dbc22ba96cca60df"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -65,9 +65,9 @@
     },
     "braindecoding/cli.py": {
       "role": "index",
-      "sha256": "c41a0a377986b01d73118049c59a5663a8c4c3493f486d5824125e604acee1b4",
-      "size": 62210,
-      "normalized_sha256": "c41a0a377986b01d73118049c59a5663a8c4c3493f486d5824125e604acee1b4"
+      "sha256": "c4359d84ea28ad7cc16c28d38c1ee97945352d2487689d6bd03da2e8cc172605",
+      "size": 62265,
+      "normalized_sha256": "c4359d84ea28ad7cc16c28d38c1ee97945352d2487689d6bd03da2e8cc172605"
     },
     "braindecoding/config.py": {
       "role": "index",
@@ -95,9 +95,9 @@
     },
     "braindecoding/data/dascoli_sequence_split.py": {
       "role": "index",
-      "sha256": "a1205e297ab39d3093860ef323367027de16996131748313ba0775a18611fc11",
-      "size": 33283,
-      "normalized_sha256": "a1205e297ab39d3093860ef323367027de16996131748313ba0775a18611fc11"
+      "sha256": "fe2834e0e6ecb380d2b85c2c52fbe329825236037051d3c3badace3689faa175",
+      "size": 33291,
+      "normalized_sha256": "fe2834e0e6ecb380d2b85c2c52fbe329825236037051d3c3badace3689faa175"
     },
     "braindecoding/data/dataset_builder.py": {
       "role": "index",
@@ -107,9 +107,9 @@
     },
     "braindecoding/data/derived_cache.py": {
       "role": "index",
-      "sha256": "f8d7925cffef7f1c720573ef6f921151568a8f14c6266dc891cc3b645f58216f",
-      "size": 10979,
-      "normalized_sha256": "c0adfea6d46a2031b1e3f3ee550cd8c4c69d1d4e0621a9430c45888447b2a704"
+      "sha256": "c51bff350747f4a630ccf7d4d48d98b7a8713efdece16745678be89c58ffa774",
+      "size": 11009,
+      "normalized_sha256": "c51bff350747f4a630ccf7d4d48d98b7a8713efdece16745678be89c58ffa774"
     },
     "braindecoding/data/event_table.py": {
       "role": "index",
@@ -122,6 +122,12 @@
       "sha256": "bbb39f2ec2e20f49075ec6c4f75bbddcee1e71bb7cb0f144226ec2a6eb4ea18a",
       "size": 5967,
       "normalized_sha256": "bbb39f2ec2e20f49075ec6c4f75bbddcee1e71bb7cb0f144226ec2a6eb4ea18a"
+    },
+    "braindecoding/data/lpphk_dataset.py": {
+      "role": "index",
+      "sha256": "a4f39ed073ee31967718e252b7ed4ae874da93036ddc1a6ee977556d3b13f7f4",
+      "size": 57212,
+      "normalized_sha256": "a4f39ed073ee31967718e252b7ed4ae874da93036ddc1a6ee977556d3b13f7f4"
     },
     "braindecoding/data/pallier2025_dataset.py": {
       "role": "index",
@@ -137,9 +143,9 @@
     },
     "braindecoding/data/sensor_coordinates.py": {
       "role": "index",
-      "sha256": "676ef00454718d9c93b5ad474d85f24732b69c17f344ccaff99ef392a1892325",
-      "size": 3342,
-      "normalized_sha256": "676ef00454718d9c93b5ad474d85f24732b69c17f344ccaff99ef392a1892325"
+      "sha256": "2d990b2491cb23b0faa57439705efaa0e05b76d79f04efd9c3946e359b04a4dd",
+      "size": 6433,
+      "normalized_sha256": "2d990b2491cb23b0faa57439705efaa0e05b76d79f04efd9c3946e359b04a4dd"
     },
     "braindecoding/data/synthetic_timing_dataset.py": {
       "role": "index",
@@ -155,9 +161,9 @@
     },
     "braindecoding/data/word_window_dataset.py": {
       "role": "index",
-      "sha256": "e41cdcf52c6df2e0036054477bad9a0a80277947a9f4327a2373ba7273cdf70b",
-      "size": 65863,
-      "normalized_sha256": "e41cdcf52c6df2e0036054477bad9a0a80277947a9f4327a2373ba7273cdf70b"
+      "sha256": "f975e0d4cd0c56ba7d60ccd14bb72e7246f04560bb03e325d95aecfb7b546f3b",
+      "size": 66032,
+      "normalized_sha256": "f975e0d4cd0c56ba7d60ccd14bb72e7246f04560bb03e325d95aecfb7b546f3b"
     },
     "braindecoding/decoding/__init__.py": {
       "role": "index",
@@ -227,9 +233,9 @@
     },
     "braindecoding/evaluation/duration_shortcut_diagnostics.py": {
       "role": "index",
-      "sha256": "48c566b8d15b680162e6cce0e7367ebd7f5e9e5421b2ec8d03fd47a451b827cc",
-      "size": 84362,
-      "normalized_sha256": "48c566b8d15b680162e6cce0e7367ebd7f5e9e5421b2ec8d03fd47a451b827cc"
+      "sha256": "2f4dd80f8c312ca72b4f068e2e40fe8f601172167e54ea8fd13b2f8272139994",
+      "size": 84383,
+      "normalized_sha256": "2f4dd80f8c312ca72b4f068e2e40fe8f601172167e54ea8fd13b2f8272139994"
     },
     "braindecoding/evaluation/evaluation_exports.py": {
       "role": "index",
@@ -623,9 +629,9 @@
     },
     "braindecoding/training/workflow_runner.py": {
       "role": "index",
-      "sha256": "495e52be5eeef958f765c84543cae24adb5391ce0d11c487d0e22daedd005db8",
-      "size": 133816,
-      "normalized_sha256": "495e52be5eeef958f765c84543cae24adb5391ce0d11c487d0e22daedd005db8"
+      "sha256": "51c9f7f8abd6b6f8385fbe5cb8859727af400c0ad40a31b99a871d62832b2247",
+      "size": 137690,
+      "normalized_sha256": "51c9f7f8abd6b6f8385fbe5cb8859727af400c0ad40a31b99a871d62832b2247"
     },
     "configs/controls/common_mode_subtraction/chineseeeg2_common_mode_subtraction_control.yaml": {
       "role": "observe",
@@ -1198,9 +1204,9 @@
     },
     "scripts/cache_archive.py": {
       "role": "index",
-      "sha256": "c910d1aa8018d6a24ef921d2b9b63a51b55faaf53e6e02343c2d4eee63278720",
-      "size": 21237,
-      "normalized_sha256": "c910d1aa8018d6a24ef921d2b9b63a51b55faaf53e6e02343c2d4eee63278720"
+      "sha256": "2749cafbff53c7c6eb3cdab94d4dba2e12ea19695bc139d550949fb073461c59",
+      "size": 21419,
+      "normalized_sha256": "2749cafbff53c7c6eb3cdab94d4dba2e12ea19695bc139d550949fb073461c59"
     },
     "scripts/colab/colab_cpu_cache.ipynb": {
       "role": "index",
