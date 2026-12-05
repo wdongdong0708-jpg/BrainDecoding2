@@ -1099,3 +1099,361 @@ def test_vocab250_word_macro_and_full_vocab_subject_macro_early_stop_contracts()
     h0 = fv["horizons"]["0"]
     assert h0["word_macro_top10"] == pytest.approx(2.0 / 6.0, abs=1e-6)
     assert h0["subject_macro_top10"] == pytest.approx(21.0 / 25.0, abs=1e-6)
+
+
+def test_libribrain100_protocol_b_configs_match_primary_contract():
+    from braindecoding.training.debiased_losses import resolve_siamese_debiased_config
+
+    b1_cfg, _ = build_workflow_config(
+        "libribrain100",
+        config_path="configs/training/libribrain100_dascoli_word_encoder.yaml",
+        seed=0,
+    )
+    assert b1_cfg["workflow"]["stage"] == "word"
+    assert b1_cfg["dataset"]["id"] == "libribrain100"
+    assert b1_cfg["dataset"]["split_policy"] == "dascoli_sequence_hash"
+    assert float(b1_cfg["dataset"]["window_seconds"]) == pytest.approx(3.0)
+    assert float(b1_cfg["dataset"]["baseline_seconds"]) == pytest.approx(0.5)
+    assert float(b1_cfg["dataset"]["clamp"]) == pytest.approx(5.0)
+    assert str(b1_cfg["cache"]["event_table"]).replace("\\", "/").endswith(
+        "libribrain100/events/events_dascoli_80_10_10.csv"
+    )
+    assert b1_cfg["model"]["use_transformer"] is False
+    assert b1_cfg["workflow"]["precision"] == "fp32"
+    assert b1_cfg["training"]["precision"] == "fp32"
+    assert b1_cfg["training"]["amp"] is False
+    assert int(b1_cfg["training"]["batch_size"]) == 128
+    assert float(b1_cfg["training"]["learning_rate"]) == pytest.approx(1e-4)
+    assert float(b1_cfg["training"]["weight_decay"]) == pytest.approx(0.0)
+    assert int(b1_cfg["training"]["epochs"]) == 50
+    assert int(b1_cfg["training"]["patience"]) == 10
+    assert b1_cfg["training"]["early_stop_metric"] == "vocab250"
+
+    b4_cfg, _ = build_workflow_config(
+        "libribrain100",
+        config_path="configs/training/libribrain100_protocol_b_salience_additive_noshift.yaml",
+        seed=0,
+    )
+    assert b4_cfg["workflow"]["stage"] == "context"
+    assert b4_cfg["dataset"]["id"] == "libribrain100"
+    assert b4_cfg["dataset"]["split_policy"] == "dascoli_sequence_hash"
+    assert float(b4_cfg["dataset"]["window_seconds"]) == pytest.approx(3.0)
+    assert str(b4_cfg["cache"]["event_table"]).replace("\\", "/").endswith(
+        "libribrain100/events/events_dascoli_80_10_10.csv"
+    )
+    assert b4_cfg["model"]["use_transformer"] is True
+    tf = b4_cfg["model"]["transformer"]
+    assert tf["architecture"] == "salience_gated_additive"
+    assert int(tf["heads"]) == 16
+    assert int(tf["head_dimension"]) == 32
+    assert int(tf["max_relative_distance"]) == 24
+    assert float(tf["residual_max_norm"]) == pytest.approx(0.65)
+    assert int(b4_cfg["training"]["batch_size"]) == 128
+    assert float(b4_cfg["training"]["learning_rate"]) == pytest.approx(3e-4)
+    assert float(b4_cfg["training"]["weight_decay"]) == pytest.approx(0.01)
+    assert int(b4_cfg["training"]["epochs"]) == 30
+    assert int(b4_cfg["training"]["patience"]) == 6
+    assert int(b4_cfg["training"]["freeze_brain_encoder_epochs"]) == 30
+    assert b4_cfg["training"]["early_stop_metric"] == "vocab250"
+    sd_cfg = resolve_siamese_debiased_config(b4_cfg)
+    assert sd_cfg["enabled"] is False
+    assert sd_cfg["preextract_frozen_cnn"] is True
+
+
+def test_paired_group_by_auto_session_and_recording_for_single_subject(
+    tmp_path: Path, monkeypatch
+):
+    from braindecoding.evaluation.dascoli_comparison_evaluation import (
+        _extract_session_group_id,
+        _resolve_paired_group_mode,
+        build_parser as build_eval_parser,
+    )
+
+    assert _extract_session_group_id("libribrain100|sub-0|ses-05|task-sherlock1|run-2") == "sub-0|ses-05"
+    assert _extract_session_group_id("pallier2025|sub-01|run-01") == "pallier2025|sub-01|run-01"
+
+    assert (
+        _resolve_paired_group_mode(
+            "auto",
+            subject_count=19,
+            eval_recording_ids=["broderick2018|sub-01|run-01", "broderick2018|sub-02|run-01"],
+        )
+        == "subject"
+    )
+    assert (
+        _resolve_paired_group_mode(
+            "auto",
+            subject_count=1,
+            eval_recording_ids=[
+                "libribrain100|sub-0|ses-01|task-sherlock1|run-1",
+                "libribrain100|sub-0|ses-02|task-sherlock1|run-1",
+            ],
+        )
+        == "session"
+    )
+    assert (
+        _resolve_paired_group_mode(
+            "auto",
+            subject_count=1,
+            eval_recording_ids=["ds|sub-0|run-1", "ds|sub-0|run-2"],
+        )
+        == "recording"
+    )
+    parsed = build_eval_parser().parse_args(
+        ["--model", "B1=a.ckpt", "--paired-group-by", "recording"]
+    )
+    assert parsed.paired_group_by == "recording"
+
+    # 构造最小单被试（sub-0，3 sessions × 2 runs = 6 recordings）libribrain100 派生缓存并跑通双模型评估
+    ds_root = tmp_path / "libribrain100"
+    events_dir = ds_root / "events"
+    meg_dir = ds_root / "signals" / "meg_50hz"
+    text_dir = ds_root / "text" / "t5_large_layer_0_5"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    meg_dir.mkdir(parents=True, exist_ok=True)
+    text_dir.mkdir(parents=True, exist_ok=True)
+
+    rng = np.random.default_rng(77)
+    channels = 8
+    embedding_dim = 1024
+    vocab = [f"word_{i:02d}" for i in range(18)]
+    emb = rng.standard_normal((len(vocab), embedding_dim)).astype(np.float32)
+    emb /= np.linalg.norm(emb, axis=1, keepdims=True)
+    np.savez(
+        text_dir / "embeddings.npz",
+        words=np.asarray(vocab, dtype=str),
+        embeddings=emb,
+    )
+    text_cfg = {
+        "model_name": "t5-large",
+        "layer_fraction": 0.5,
+        "token_aggregation": "mean",
+        "embedding_dimension": embedding_dim,
+        "word_normalization": "canonical_standard_word",
+    }
+    (text_dir / "embeddings.json").write_text(
+        json.dumps({"signature": text_embedding_signature(text_cfg)}),
+        encoding="utf-8",
+    )
+
+    total_samples = 7000
+    subj = "sub-0"
+    subj_dir = meg_dir / subj
+    subj_dir.mkdir(parents=True, exist_ok=True)
+    rows: list[dict] = []
+    ev_i = 0
+    for ses_idx in range(1, 4):
+        for run_idx in range(1, 3):
+            ses = f"ses-{ses_idx:02d}"
+            run = f"run-{run_idx}"
+            stem = f"{ses}_task-sherlock1_{run}"
+            sig_rel = f"{subj}/{stem}.npy"
+            np.save(
+                meg_dir / sig_rel,
+                rng.standard_normal((channels, total_samples)).astype(np.float32),
+            )
+            (subj_dir / f"{stem}.json").write_text(
+                json.dumps(
+                    {
+                        "channel_names": [f"MEG{c:04d}" for c in range(channels)],
+                        "source_first_samp": 0,
+                        "source_sampling_rate_hz": 250.0,
+                        "output_sampling_rate_hz": 50.0,
+                        "output_sample_count": total_samples,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rec_id = f"libribrain100|{subj}|{ses}|task-sherlock1|{run}"
+            mat_id = f"libribrain100|{ses}|task-sherlock1|{run}"
+            rec_order = 0
+            for sent_i in range(12):
+                base_t = 2.0 + sent_i * 10.5
+                ctx_uid = f"{mat_id}|sent-{sent_i:04d}"
+                for w_i in range(4):
+                    w = vocab[(ses_idx * 5 + run_idx * 3 + sent_i * 2 + w_i) % len(vocab)]
+                    onset = base_t + w_i * 0.45
+                    rows.append(
+                        {
+                            "事件编号": f"ev-{ev_i:06d}",
+                            "受试者": subj,
+                            "记录编号": rec_id,
+                            "材料编号": mat_id,
+                            "划分单元": mat_id,
+                            "记录内序号": rec_order,
+                            "词": w,
+                            "标准词": w,
+                            "开始时间": onset,
+                            "结束时间": onset + 0.35,
+                            "上下文编号": ctx_uid,
+                            "数据划分": "train",
+                            "是否可训练": True,
+                            "排除原因": "",
+                            "会话": ses,
+                            "任务": "sherlock1",
+                            "运行编号": run,
+                            "语料": "sherlock",
+                            "原事件行号": rec_order,
+                            "词性": "NOUN",
+                            "是否内容词": True,
+                            "信号相对路径": sig_rel,
+                        }
+                    )
+                    ev_i += 1
+                    rec_order += 1
+
+    src_csv = events_dir / "events.csv"
+    df = pd.DataFrame(rows)
+    validate_event_table(df)
+    df.to_csv(src_csv, index=False, encoding="utf-8")
+
+    # 强制每个 recording 均有 train 与 test 句子，保证 3 sessions / 6 recordings 全部进入配对检验
+    derived_csv = events_dir / "events_dascoli_80_10_10.csv"
+    derived_df = df.copy()
+    is_test = derived_df["上下文编号"].str.endswith(("sent-0010", "sent-0011"))
+    is_val = derived_df["上下文编号"].str.endswith("sent-0009")
+    derived_df["数据划分"] = np.where(is_test, "test", np.where(is_val, "val", "train"))
+    derived_df["划分单元"] = "dascoli_seq|" + derived_df["上下文编号"].astype(str)
+    derived_df.to_csv(derived_csv, index=False, encoding="utf-8")
+
+    monkeypatch.setenv("BRAINDECODING_CACHE_DIR", str(tmp_path))
+
+    ds_cfg = {
+        "window_seconds": 3.0,
+        "window_start_offset_seconds": 0.0,
+        "baseline_seconds": 0.5,
+        "clamp": 5.0,
+        "expected_meg_channel_count": channels,
+        "event_table_path": str(derived_csv),
+    }
+    probe_ds = WordWindowDataset(
+        derived_df[derived_df["数据划分"] == "test"].reset_index(drop=True),
+        ds_cfg,
+        meg_dir,
+        text_dir / "embeddings.npz",
+        text_cfg,
+    )
+
+    # 构造两个最小检查点（B1 单窗 + B4 V1_NoShift）
+    b1_model_cfg = {
+        "embedding_dimension": embedding_dim,
+        "use_transformer": False,
+        "context_mode": "grouped",
+        "conv": {
+            "merger_channels": 8,
+            "merger_position_dimension": 8,
+            "merger_per_subject": True,
+            "merger_dropout": 0.0,
+            "initial_linear": 16,
+            "hidden": 16,
+            "depth": 2,
+            "kernel_size": 3,
+            "dilation_growth": 2,
+            "dilation_period": 2,
+            "dropout_input": 0.0,
+            "convolution_dropout": 0.0,
+            "batch_norm": True,
+            "gelu": True,
+            "skip": True,
+            "glu_every": 2,
+            "glu_context": 1,
+            "temporal_attention_hidden": 16,
+        },
+    }
+    b4_model_cfg = {
+        **b1_model_cfg,
+        "use_transformer": True,
+        "transformer": {
+            "architecture": "salience_gated_additive",
+            "heads": 4,
+            "head_dimension": 8,
+            "max_relative_distance": 8,
+            "residual_max_norm": 0.65,
+            "attention_dropout": 0.0,
+        },
+    }
+
+    b1_ckpt = tmp_path / "b1.ckpt"
+    b4_ckpt = tmp_path / "b4.ckpt"
+    for ckpt_path, mcfg in ((b1_ckpt, b1_model_cfg), (b4_ckpt, b4_model_cfg)):
+        m = build_brain_embedding_model(
+            probe_ds.channel_count, probe_ds.channel_positions, 1, mcfg
+        )
+        torch.save(
+            {
+                "epoch": 2,
+                "model_config": mcfg,
+                "model_state": m.state_dict(),
+                "subject_ids": [subj],
+                "window_seconds": 3.0,
+                "window_start_offset_seconds": 0.0,
+                "baseline_seconds": 0.5,
+                "clamp": 5.0,
+                "config": {
+                    "dataset": ds_cfg,
+                    "model": mcfg,
+                    "text_embedding": text_cfg,
+                },
+            },
+            ckpt_path,
+        )
+
+    rep_auto = run_dascoli_comparison_evaluation(
+        dataset="libribrain100",
+        model_specs=[("B1_BrainModule", b1_ckpt), ("B4_V1_NoShift", b4_ckpt)],
+        event_table=derived_csv,
+        protocol_name="libribrain100_n01_protocol_b_dascoli_3s",
+        split="test",
+        seed=0,
+        vocab_sizes=(12, 6),
+        shift_seconds=(-10.0, -20.0),
+        preroll_seconds=35.0,
+        min_gap_seconds=10.0,
+        eval_batch_size=32,
+        precision="fp32",
+        include_full_vocab=True,
+        paired_group_by="auto",
+        require_cache=False,
+    )
+    assert rep_auto["paired_group_by"] == "session"
+    v12_stat = rep_auto["paired_subject_tests_vs_first"]["B4_V1_NoShift"]["V12"][
+        "clean_macro_top10"
+    ]
+    assert v12_stat["total_subjects"] == 3
+    fv_stat = rep_auto["full_vocab"]["paired_subject_tests_vs_first"]["B4_V1_NoShift"][
+        "clean_micro_top10"
+    ]
+    assert fv_stat["total_subjects"] == 3
+    rendered_auto = format_dascoli_comparison_table(rep_auto)
+    assert "--- Per-Session Paired Wilcoxon vs First Model ---" in rendered_auto
+    assert "--- Full-Vocab Per-Session Paired Wilcoxon ---" in rendered_auto
+    assert "(ses=" in rendered_auto
+
+    rep_rec = run_dascoli_comparison_evaluation(
+        dataset="libribrain100",
+        model_specs=[("B1_BrainModule", b1_ckpt), ("B4_V1_NoShift", b4_ckpt)],
+        event_table=derived_csv,
+        protocol_name="libribrain100_n01_protocol_b_dascoli_3s",
+        split="test",
+        seed=0,
+        vocab_sizes=(12, 6),
+        shift_seconds=(-10.0,),
+        preroll_seconds=35.0,
+        min_gap_seconds=10.0,
+        eval_batch_size=32,
+        precision="fp32",
+        include_full_vocab=True,
+        paired_group_by="recording",
+        require_cache=False,
+    )
+    assert rep_rec["paired_group_by"] == "recording"
+    assert (
+        rep_rec["paired_subject_tests_vs_first"]["B4_V1_NoShift"]["V12"][
+            "clean_macro_top10"
+        ]["total_subjects"]
+        == 6
+    )
+    rendered_rec = format_dascoli_comparison_table(rep_rec)
+    assert "--- Per-Recording Paired Wilcoxon vs First Model ---" in rendered_rec
+    assert "--- Full-Vocab Per-Recording Paired Wilcoxon ---" in rendered_rec
+    assert "(rec=" in rendered_rec

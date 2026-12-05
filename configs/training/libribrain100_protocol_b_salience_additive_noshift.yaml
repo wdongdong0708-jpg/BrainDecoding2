@@ -1,0 +1,63 @@
+# 正式实验主协议（Protocol B）+ 正式实验主方法（V1_NoShift）— LibriBrain100 英语 306 导 MEG（sub-0，114 runs）
+# 冻结 Stage-1 B1_BrainModule（3.0s, d'Ascoli 80/10/10）+ 1 层纯词内一元门控加性编码器 SalienceGatedAdditiveEncoder
+# 严格零调参 1:1 复用 Listen / Read / Broderick / LPPHK 主协议超参（16x32, ±24, residual_max_norm=0.65, bs=128, lr=3e-4, wd=0.01, vocab250）
+# 纯 Clean SigLIP（默认关闭错位支路并保留冻结 CNN 单路预提取，无需传 --no-siamese-debiased）
+# 启动命令：
+#   python -u -m braindecoding train \
+#     --config configs/training/libribrain100_protocol_b_salience_additive_noshift.yaml \
+#     --exp-tag proto_b_libribrain_b4_v1_noshift --word-exp-tag proto_b_libribrain_b1_word \
+#     --seed 0 --require-cache --resume auto
+extends: ./libribrain100_dascoli_word_encoder.yaml
+
+workflow:
+  dataset: libribrain100
+  stage: context
+  subject: all
+  precision: bf16-mixed
+  window_seconds: 3.0
+  window_start_offset_seconds: 0.0
+
+experiment:
+  task: word_decoding
+  dataset: libribrain100
+  subject_scope: all_subjects
+  id: main_context_v1_noshift
+  category: main
+  output_group: unified_rolling_v2
+
+model:
+  embedding_dimension: 1024
+  use_transformer: true
+  context_mode: grouped
+  transformer:
+    architecture: salience_gated_additive
+    heads: 16
+    head_dimension: 32
+    max_relative_distance: 24
+    residual_max_norm: 0.65
+    attention_dropout: 0.1
+
+training:
+  seed: 0
+  precision: bf16-mixed
+  amp: true
+  amp_dtype: bfloat16
+  epochs: 30
+  batch_size: 128
+  eval_batch_size: 1024
+  validation_query_batch_size: 1024
+  learning_rate: 3.0e-4
+  weight_decay: 0.01
+  patience: 6
+  early_stop_metric: vocab250
+  early_stop_min_epoch: 3
+  freeze_brain_encoder_epochs: 30
+  preserve_complete_groups: true
+  save_last_checkpoint: true
+  warm_start_from: main_word
+  warm_start_output_group: unified_rolling_v2
+
+siamese_debiased:
+  enabled: false
+  preextract_frozen_cnn: true
+  cache_preextracted_to_disk: true

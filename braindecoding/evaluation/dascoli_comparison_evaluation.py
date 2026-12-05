@@ -60,6 +60,9 @@ from braindecoding.training.workflow_runner import (
 DEFAULT_COMPARISON_VOCAB_SIZES: tuple[int, ...] = (250, 50)
 DEFAULT_PREROLL_SHIFT_SECONDS: tuple[float, ...] = (-10.0, -20.0, -30.0, -40.0)
 DEFAULT_PREROLL_SECONDS: float = 55.0
+VALID_PAIRED_GROUP_BY: tuple[str, ...] = ("auto", "subject", "session", "recording")
+_SESSION_TOKEN_RE = re.compile(r"(?:^|\|)(ses-[^|]+)(?=\||$)", re.IGNORECASE)
+_SUBJECT_TOKEN_RE = re.compile(r"(?:^|\|)(sub-[^|]+)(?=\||$)", re.IGNORECASE)
 
 
 def _parse_int_csv(raw: str | Sequence[int]) -> tuple[int, ...]:
@@ -222,6 +225,69 @@ def _resolve_subject_labels(
         else np.asarray(raw_idx)
     )
     return [inv.get(int(v), f"subj-{int(v)}") for v in arr.tolist()]
+
+
+def _extract_session_group_id(recording_id: str) -> str:
+    """从规范 recording_id 中提取跨日独立采集 session 标识（含 sub 前缀防跨被试碰撞；无 ses 时回退原录音编号）。"""
+    text = str(recording_id or "").strip()
+    ses_match = _SESSION_TOKEN_RE.search(text)
+    if not ses_match:
+        return text
+    ses_tok = ses_match.group(1)
+    sub_match = _SUBJECT_TOKEN_RE.search(text)
+    if sub_match:
+        return f"{sub_match.group(1)}|{ses_tok}"
+    return ses_tok
+
+
+def _resolve_paired_group_mode(
+    requested_mode: str,
+    *,
+    subject_count: int,
+    eval_recording_ids: Sequence[str] | None,
+) -> str:
+    """解析配对 Wilcoxon 检验的分组粒度（auto：多被试走 subject，单被试优先走 session，其次 recording）。"""
+    mode = str(requested_mode or "auto").strip().lower()
+    if mode not in VALID_PAIRED_GROUP_BY:
+        raise ValueError(
+            f"不支持的 paired_group_by={requested_mode!r}，可选：{VALID_PAIRED_GROUP_BY}"
+        )
+    if mode != "auto":
+        return mode
+    if int(subject_count) >= 2:
+        return "subject"
+    if eval_recording_ids:
+        ses_labels = {
+            _extract_session_group_id(str(rec))
+            for rec in eval_recording_ids
+            if _SESSION_TOKEN_RE.search(str(rec or ""))
+        }
+        if len(ses_labels) >= 2:
+            return "session"
+        rec_labels = {str(rec).strip() for rec in eval_recording_ids if str(rec or "").strip()}
+        if len(rec_labels) >= 2:
+            return "recording"
+    return "subject"
+
+
+def _resolve_paired_group_labels(
+    encoded: Mapping[str, Any],
+    subject_map: Mapping[str, int] | None,
+    *,
+    group_by: str,
+) -> list[str] | None:
+    """按解析后的配对粒度（subject / session / recording）提取逐样本分组标签。"""
+    if group_by == "subject":
+        return _resolve_subject_labels(encoded, subject_map)
+    raw_recs = encoded.get("recording_ids")
+    if raw_recs is None:
+        return _resolve_subject_labels(encoded, subject_map)
+    recs = [str(r) for r in raw_recs]
+    if group_by == "recording":
+        return recs
+    if group_by == "session":
+        return [_extract_session_group_id(r) for r in recs]
+    raise ValueError(f"不支持的配对分组粒度：{group_by!r}")
 
 
 def _summarize_per_subject_retrieval(
@@ -661,6 +727,7 @@ def run_dascoli_comparison_evaluation(
     skip_spliced: bool = False,
     include_test_freq_vocab_audit: bool = True,
     include_full_vocab: bool = False,
+    paired_group_by: str = "auto",
     max_eval_rows: int | None = None,
     require_cache: bool = True,
     show_progress: bool = False,
@@ -723,6 +790,20 @@ def run_dascoli_comparison_evaluation(
         eval_table = limit_rows(eval_table, int(max_eval_rows))
     if len(eval_table) == 0:
         raise ValueError(f"事件表 {event_table_path} 在划分 {split!r} 上无可评估事件。")
+
+    eval_rec_col = (
+        "recording_id"
+        if "recording_id" in eval_table.columns
+        else ("记录编号" if "记录编号" in eval_table.columns else None)
+    )
+    eval_recording_ids = (
+        eval_table[eval_rec_col].astype(str).tolist() if eval_rec_col is not None else None
+    )
+    resolved_paired_group_by = _resolve_paired_group_mode(
+        paired_group_by,
+        subject_count=len(selected_subjects),
+        eval_recording_ids=eval_recording_ids,
+    )
 
     first_emb_sha = str(first_ckpt.get("embedding_sha256") or "").strip()
     base_eval_ds = meg_word_task.build_dataset(cfg, eval_table)
@@ -1003,12 +1084,16 @@ def run_dascoli_comparison_evaluation(
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-        clean_subject_labels = _resolve_subject_labels(
-            clean_encoded, getattr(clean_ds, "subject_map", None)
+        clean_subject_labels = _resolve_paired_group_labels(
+            clean_encoded,
+            getattr(clean_ds, "subject_map", None),
+            group_by=resolved_paired_group_by,
         )
         spliced_subject_labels = (
-            _resolve_subject_labels(
-                spliced_encoded, getattr(clean_ds, "subject_map", None)
+            _resolve_paired_group_labels(
+                spliced_encoded,
+                getattr(clean_ds, "subject_map", None),
+                group_by=resolved_paired_group_by,
             )
             if spliced_encoded is not None
             else None
@@ -1037,8 +1122,10 @@ def run_dascoli_comparison_evaluation(
                     (vn, (vp, vm)) for vn, vp, vm in _extract_horizon_views(sh_enc)
                 )
                 sh_preds, sh_mask = sh_views[h_name]
-                sh_subjs = _resolve_subject_labels(
-                    sh_enc, getattr(clean_ds, "subject_map", None)
+                sh_subjs = _resolve_paired_group_labels(
+                    sh_enc,
+                    getattr(clean_ds, "subject_map", None),
+                    group_by=resolved_paired_group_by,
                 )
                 offset_key = f"{s_sec:+.1f}s"
                 shifted_by_offset[offset_key] = _score_vocab_banks(
@@ -1495,6 +1582,8 @@ def run_dascoli_comparison_evaluation(
         "preroll_seconds": float(effective_preroll),
         "min_gap_seconds": float(min_gap_seconds),
         "summary_table": summary_rows,
+        "paired_group_by": resolved_paired_group_by,
+        "paired_group_by_requested": str(paired_group_by or "auto").strip().lower(),
         "paired_subject_tests_vs_first": paired_subject_tests_vs_first,
         "paired_subject_tests_pairwise": paired_subject_tests_pairwise,
         "audit_test_freq_vocab": audit_test_freq_report,
@@ -1572,10 +1661,17 @@ def format_dascoli_comparison_table(report: Mapping[str, Any]) -> str:
                 )
         return parts
 
+    group_by = str(report.get("paired_group_by") or "subject").strip().lower()
+    unit_title, unit_short = {
+        "subject": ("Per-Subject", "subj"),
+        "session": ("Per-Session", "ses"),
+        "recording": ("Per-Recording", "rec"),
+    }.get(group_by, ("Per-Subject", "subj"))
+
     paired = report.get("paired_subject_tests_vs_first") or {}
     if paired:
         lines.append("")
-        lines.append("--- Per-Subject Paired Wilcoxon vs First Model ---")
+        lines.append(f"--- {unit_title} Paired Wilcoxon vs First Model ---")
         for cmp_label, per_vk in paired.items():
             parts = _format_wilcoxon_parts(per_vk)
             if parts:
@@ -1590,7 +1686,7 @@ def format_dascoli_comparison_table(report: Mapping[str, Any]) -> str:
         and pair_obj.get("baseline_model") != first_model_name
     ]
     if extra_pairs:
-        lines.append("--- Per-Subject Paired Wilcoxon (Pairwise Ablations) ---")
+        lines.append(f"--- {unit_title} Paired Wilcoxon (Pairwise Ablations) ---")
         for pair_key, pair_obj in extra_pairs:
             parts = _format_wilcoxon_parts(pair_obj.get("metrics") or {})
             if parts:
@@ -1607,7 +1703,7 @@ def format_dascoli_comparison_table(report: Mapping[str, Any]) -> str:
             lines.append(
                 f"  {str(arow['model']):<20s} | "
                 f"Cln10={_pct(arow.get('clean_top10'))} "
-                f"(subj={_pct(arow.get('clean_subj_mean_top10'))}±{_pct(arow.get('clean_subj_sem_top10'))}) | "
+                f"({unit_short}={_pct(arow.get('clean_subj_mean_top10'))}±{_pct(arow.get('clean_subj_sem_top10'))}) | "
                 f"Sh10={_pct(arow.get('shifted_top10'))} | "
                 f"Net10={_pp(arow.get('net_top10'))} | "
                 f"SpSW10={_pct(arow.get('spsw_top10'))}"
@@ -1656,7 +1752,7 @@ def format_dascoli_comparison_table(report: Mapping[str, Any]) -> str:
 
         fv_pw = fv_rep.get("paired_subject_tests_pairwise") or {}
         if fv_pw:
-            lines.append("--- Full-Vocab Per-Subject Paired Wilcoxon ---")
+            lines.append(f"--- Full-Vocab {unit_title} Paired Wilcoxon ---")
             for pair_key, pair_obj in fv_pw.items():
                 m_obj = pair_obj.get("metrics") or {}
                 fparts: list[str] = []
@@ -1735,6 +1831,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="额外输出严格基于训练集词表的全词表 FV@10 / FV MedR / SpSWfv 及配对 Wilcoxon 检验。",
     )
+    parser.add_argument(
+        "--paired-group-by",
+        default="auto",
+        choices=VALID_PAIRED_GROUP_BY,
+        help=(
+            "配对 Wilcoxon 检验分组粒度：auto（默认：多被试按 subject，单被试如 LibriBrain100 "
+            "自动按独立采集 session，缺 session 时回退 recording）、subject、session 或 recording。"
+        ),
+    )
     parser.add_argument("--max-eval-rows", type=int, default=None)
     parser.add_argument("--no-require-cache", action="store_true")
     parser.add_argument("--progress", action="store_true")
@@ -1764,6 +1869,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         skip_spliced=bool(args.skip_spliced),
         include_test_freq_vocab_audit=not bool(args.no_test_freq_audit),
         include_full_vocab=bool(args.include_full_vocab),
+        paired_group_by=args.paired_group_by,
         max_eval_rows=args.max_eval_rows,
         require_cache=not bool(args.no_require_cache),
         show_progress=bool(args.progress),

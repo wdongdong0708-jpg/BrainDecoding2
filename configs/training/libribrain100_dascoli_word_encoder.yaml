@@ -1,0 +1,40 @@
+# LibriBrain100 英语 306 导 MEG（sub-0，114 runs；协议 B / B1：对齐 d'Ascoli et al. 2025 原版单窗 BrainModule）
+# 3.0s 窗 + 0.5s 基线 + clamp=5.0 + d'Ascoli 句级哈希 80/10/10 零泄漏划分
+# 官方 defaults.py 超参（lr=1e-4, bs=128, wd=0.0, fp32/TF32, epochs=50, patience=10, early_stop_metric=vocab250）
+# 启动命令：
+#   python -u scripts/derive_dascoli_split.py --dataset libribrain100
+#   python -u -m braindecoding train --config configs/training/libribrain100_dascoli_word_encoder.yaml \
+#     --exp-tag proto_b_libribrain_b1_word --seed 0 --require-cache --resume auto
+extends: ./libribrain100_word_encoder.yaml
+
+workflow:
+  dataset: libribrain100
+  stage: word
+  subject: all
+  precision: fp32
+  window_seconds: 3.0
+  window_start_offset_seconds: 0.0
+
+dataset:
+  split_policy: dascoli_sequence_hash
+  window_seconds: 3.0
+  window_start_offset_seconds: 0.0
+  baseline_seconds: 0.5
+  clamp: 5.0
+
+cache:
+  event_table: data/cache/derived/libribrain100/events/events_dascoli_80_10_10.csv
+  meg_dir: data/cache/derived/libribrain100/signals/meg_50hz
+  text_embeddings: data/cache/derived/libribrain100/text/t5_large_layer_0_5/embeddings.npz
+
+training:
+  precision: fp32
+  amp: false
+  amp_dtype: float32
+  epochs: 50
+  batch_size: 128
+  eval_batch_size: 512
+  learning_rate: 1.0e-4
+  weight_decay: 0.0
+  patience: 10
+  early_stop_metric: vocab250
