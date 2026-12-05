@@ -1,13 +1,13 @@
 {
   "version": 1,
   "created_at": "2026-10-17T17:42:27Z",
-  "updated_at": "2026-12-05T12:39:04Z",
+  "updated_at": "2026-12-05T15:48:57Z",
   "files": {
     ".agents/skills/stage2-context-architecture-experiments/SKILL.md": {
       "role": "index",
-      "sha256": "eccd0dd271563f58756d2817a83718c6de41b420481fc2d712cc8c439a2c90b9",
-      "size": 17148,
-      "normalized_sha256": "eccd0dd271563f58756d2817a83718c6de41b420481fc2d712cc8c439a2c90b9"
+      "sha256": "5f12820743bb41bf4279c4d13c206f107ad680faef2ad4d414d14295e058070c",
+      "size": 18479,
+      "normalized_sha256": "5f12820743bb41bf4279c4d13c206f107ad680faef2ad4d414d14295e058070c"
     },
     ".gitattributes": {
       "role": "index",
@@ -23,21 +23,21 @@
     },
     "AGENTS.md": {
       "role": "index",
-      "sha256": "663583a7b9df1ec157329cb4b295fc8f5fd3849a3dd8977dd50dbed1ce9d0132",
-      "size": 19596,
-      "normalized_sha256": "663583a7b9df1ec157329cb4b295fc8f5fd3849a3dd8977dd50dbed1ce9d0132"
+      "sha256": "f6703e1d9c6f3a283708a8b1cca06339125374aee0b02f39a833f7729adba0af",
+      "size": 19828,
+      "normalized_sha256": "f6703e1d9c6f3a283708a8b1cca06339125374aee0b02f39a833f7729adba0af"
     },
     "README.md": {
       "role": "index",
-      "sha256": "55667ebc8b7bdd8edebfe2ebdc1ba112caccdd5ff76884e3a0fa6c52f4c1f6a2",
-      "size": 9778,
-      "normalized_sha256": "55667ebc8b7bdd8edebfe2ebdc1ba112caccdd5ff76884e3a0fa6c52f4c1f6a2"
+      "sha256": "af0562a9a07d0b8e312b00664b9d7bfd40477030dd21ee944d6ec4433bb1e0f5",
+      "size": 10207,
+      "normalized_sha256": "af0562a9a07d0b8e312b00664b9d7bfd40477030dd21ee944d6ec4433bb1e0f5"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "40f57bbc3b3989fcdee8a33cfffb18b2a83b2899579a4d50b4e97a38c0407fe6",
-      "size": 53817,
-      "normalized_sha256": "40f57bbc3b3989fcdee8a33cfffb18b2a83b2899579a4d50b4e97a38c0407fe6"
+      "sha256": "acadbecfb4939fd29d5e1735178d76027e491fb610a06c8328bc2d53c4694707",
+      "size": 53885,
+      "normalized_sha256": "acadbecfb4939fd29d5e1735178d76027e491fb610a06c8328bc2d53c4694707"
     },
     "aoci.meta.txt": {
       "role": "index",

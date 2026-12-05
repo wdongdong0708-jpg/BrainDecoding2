@@ -3,8 +3,8 @@
 ===C:/Users/Administrator/Desktop/BrainDecoding/===
 .gitattributes[FC3T]: F:声明Git文本文件统一使用LF行尾检出 | R:- | A:- | S:禁止改为autocrlf，否则Windows检出会重写字节导致AOCI全树Stale
 .gitignore[FC4T]: F:定义Git忽略规则，排除Python缓存、本地派生缓存、实验结果归档（data/results/studies与exports）、模型权重及本机MCP配置 | R:- | A:- | S:data/results/studies/、data/cache/、outputs/与.mcp.json禁止入库
-AGENTS.md[SG7S]: F:定义仓库AOCI认知合同、按任务体量分级获取认知分流、5顶层目录边界及172被试四数据集Protocol B+V1_NoShift论文科学主线防污染红线 | R:code:aoci.txt,code:aoci.meta.txt | A:- | S:aoci区块禁改；主线锁Protocol B(172被试四数据集)、B1基线与V1_NoShift(η_eval=0)，禁重提C-Gated或屏幕改写；事实源指local_context_decoding_protocol.md
-README.md[SG7T]: F:说明Protocol B主协议与V1_NoShift主方法、5顶层目录职责、七MEG/EEG数据集（含Listen58、Read50、Broderick19与LPPHK45）预处理契约、核心模块速查及CLI命令 | R:code:braindecoding/cli.py,code:braindecoding/data/word_window_dataset.py,code:braindecoding/training/workflow_runner.py | A:- | S:全仓仅保留README.md、AGENTS.md与local_context_decoding_protocol.md三个文档
+AGENTS.md[SG7S]: F:定义仓库AOCI认知合同、按任务体量分级获取认知分流、5顶层目录边界及173被试五数据集Protocol B+V1_NoShift论文科学主线防污染红线 | R:code:aoci.txt,code:aoci.meta.txt | A:- | S:aoci区块禁改；主线锁Protocol B(五数据集173被试，含LibriBrain100按session配对)、B1与V1_NoShift(η_eval=0)，禁重提C-Gated或改写；事实源为local_context_decoding_protocol.md
+README.md[SG7T]: F:说明Protocol B主协议与V1_NoShift主方法、5顶层目录职责、七MEG/EEG数据集（含Listen58/Read50/Broderick19/LPPHK45/LibriBrain100五主数据集173被试）预处理契约、核心模块速查及CLI命令 | R:code:braindecoding/cli.py,code:braindecoding/data/word_window_dataset.py,code:braindecoding/training/workflow_runner.py | A:- | S:全仓仅保留README.md、AGENTS.md与local_context_decoding_protocol.md三个文档
 pyproject.toml[FV8T]: F:Python项目构建元数据、含pnpl/scipy/x-transformers/einops的核心MEG依赖声明、brain-decoding命令行入口与pytest配置 | R:code:braindecoding/cli.py | A:build-system,project,tool | S:已移除jieba/matplotlib/openpyxl并加入pnpl；将pytest缓存与临时目录固定至.cache/下保持根目录整洁
 
 ===C:/Users/Administrator/Desktop/BrainDecoding/braindecoding/===
@@ -110,5 +110,5 @@ train_pallier_read.ipynb[EW5L]: F:Colab #3 pallier2025_read(ds007524)独立Noteb
 train_broderick.ipynb[EW5M]: F:Colab #4 Broderick2018 128导英语EEG GPU独立Notebook，自动复用既有features_broderick2018.tar、派生d'Ascoli 80/10/10划分并执行Protocol B下B1与B4_V1_NoShift训评 | R:code:scripts/colab_setup.py,code:scripts/cache_archive.py,code:scripts/derive_dascoli_split.py,code:scripts/evaluate_dascoli_comparison.py,code:braindecoding/cli.py | A:- | S:按BrainDecoding_v2/BrainDecoding/archives顺序自动探测归档；权重/预提取/导出写BrainDecoding_v2隔离旧实验；用%%shell+PYTHONUNBUFFERED=1与num-workers=2
 
 ===C:/Users/Administrator/Desktop/BrainDecoding/.agents/skills/stage2-context-architecture-experiments/===
-SKILL.md[SB5S]: F:固化Protocol B（3.0s+80/10/10）主协议与V1_NoShift主方法按需Skill，沉淀Listen58、Read50、Broderick19与LPPHK45四数据集172被试锚点、红队线性边界、正反先验及Colab预提取防错清单 | R:code:braindecoding/models/transformer.py,code:braindecoding/training/debiased_preextraction.py,code:braindecoding/evaluation/dascoli_comparison_evaluation.py,code:scripts/colab/train_pallier.ipynb,code:scripts/colab/train_broderick.ipynb | A:- | S:新消融默认在Protocol B+V1_NoShift全被试验收并开--include-full-vocab；Read须STI101对齐；LPPHK用STIM2+BGE-M3；跨词严格线性保锥轴锁，禁复试SwiGLU/LRU
+SKILL.md[SB5S]: F:固化Protocol B（3.0s+80/10/10）主协议与V1_NoShift主方法按需Skill，沉淀Listen58、Read50、Broderick19、LPPHK45与LibriBrain100五数据集173被试锚点、红队线性边界、正反先验及Colab防错清单 | R:code:braindecoding/models/transformer.py,code:braindecoding/training/debiased_preextraction.py,code:braindecoding/evaluation/dascoli_comparison_evaluation.py,code:scripts/colab/train_pallier.ipynb,code:scripts/colab/train_libribrain.ipynb | A:- | S:消融锁Protocol B+V1_NoShift全量及--include-full-vocab；Read用STI101、LPPHK用STIM2+BGE-M3、LibriBrain100按session配对；跨词严格线性保锥轴锁，禁复试SwiGLU/LRU
 
